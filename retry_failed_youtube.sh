@@ -1,87 +1,92 @@
-#!/bin/bash
-# Retries specific failed YouTube uploads (excludes clips that hit the daily quota cap).
+#!/usr/bin/env bash
+# Retries failed YouTube uploads, routing each clip to its own channel account.
 
-ACCOUNT_ID=$(curl -s http://localhost:3000/api/youtube/status | python3 -c "
-import json, sys
-data = json.load(sys.stdin)
-connected = [a['id'] for a in data.get('accounts', []) if a.get('connected')]
-print(connected[0] if connected else '')
-")
+set -euo pipefail
 
-if [ -z "$ACCOUNT_ID" ]; then
-  echo "No connected YouTube account found. Aborting."
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+SCHEDULE="${DATA_DIR:-$ROOT/dashboard}/schedule.json"
+BASE_URL="${DASHBOARD_URL:-http://localhost:3000}"
+
+if [ ! -f "$SCHEDULE" ]; then
+  echo "No schedule file at $SCHEDULE"
   exit 1
 fi
 
-echo "Using YouTube account: $ACCOUNT_ID"
-echo ""
+python3 - "$SCHEDULE" "$BASE_URL" <<'PY'
+import json, sys, time, urllib.request
 
-# Only the connection-error failures — NOT the quota-cap one (Best_Financial_Advice clip08)
-FILES=(
-  "TOM_HOLLAND_How_Tom_Overcame_Social_Anxi_clip05_A_jaw-dropping_high-stakes_awe_story_of_.mp4"
-  "TOM_HOLLAND_How_Tom_Overcame_Social_Anxi_clip06_Jays_story_of_making_a_peace_sound_and_h.mp4"
-  "Communicate_with_Confidence_The_Blueprin_clip05_Genius_parentingrelationship_reframe_wit.mp4"
-  "Communicate_with_Confidence_The_Blueprin_clip06_A_vivid_before-and-after_demo_of_watered.mp4"
-  "Communicate_with_Confidence_The_Blueprin_clip07_The_counterintuitive_gem_the_more_words_.mp4"
-  "Billionaires_WARNING_Im_SELLING_The_Cras_clip07_Maternal_mortality_as_the_measure_of_civ.mp4"
-)
+schedule_path, base = sys.argv[1], sys.argv[2].rstrip("/")
+CHANNEL_ACCOUNT_MAP = {
+    "podcast": "yo-1782235160731",
+    "football": "yo-1783518807860",
+    "streamers": "yo-1783880594361",
+}
 
-for filename in "${FILES[@]}"; do
-  TITLE=$(python3 -c "
-import json
-with open('dashboard/schedule.json') as f:
-    data = json.load(f)
-print(data.get('$filename', {}).get('title', ''))
-")
-  DESC=$(python3 -c "
-import json
-with open('dashboard/schedule.json') as f:
-    data = json.load(f)
-print(data.get('$filename', {}).get('description', ''))
-")
+def normalize(channel):
+    if channel == "football":
+        return "football"
+    if channel == "streamers":
+        return "streamers"
+    return "podcast"
 
-  echo "Retrying: $filename"
-  JOB=$(curl -s -X POST http://localhost:3000/api/upload/youtube \
-    -H "Content-Type: application/json" \
-    --data-binary @<(python3 -c "
-import json
-print(json.dumps({
-    'filename': '''$filename''',
-    'title': '''$TITLE''',
-    'description': '''$DESC''',
-    'visibility': 'public',
-    'accountId': '''$ACCOUNT_ID'''
-}))
-"))
+with open(schedule_path) as f:
+    schedule = json.load(f)
 
-  JOB_ID=$(echo "$JOB" | python3 -c "import json,sys; print(json.load(sys.stdin).get('jobId',''))")
+failed = [
+    (fn, entry) for fn, entry in schedule.items()
+    if entry.get("status") == "failed"
+    and "exceeded the number of videos they may upload" not in (entry.get("error") or "")
+]
 
-  if [ -z "$JOB_ID" ]; then
-    echo "  Failed to start job: $JOB"
-    continue
-  fi
+if not failed:
+    print("No failed YouTube uploads to retry.")
+    sys.exit(0)
 
-  for i in $(seq 1 60); do
-    sleep 3
-    STATUS=$(curl -s http://localhost:3000/api/upload-progress/$JOB_ID | tail -1 | python3 -c "
-import json,sys
-try:
-    for line in sys.stdin:
-        if line.startswith('data: '):
-            last = line[6:]
-    d = json.loads(last)
-    print(d.get('status',''))
-except: print('')
-" 2>/dev/null)
-    if [ "$STATUS" = "complete" ] || [ "$STATUS" = "error" ]; then
-      echo "  Result: $STATUS"
-      break
-    fi
-  done
+for filename, entry in failed:
+    channel = normalize(entry.get("channel"))
+    account_id = entry.get("accountId") or CHANNEL_ACCOUNT_MAP[channel]
+    payload = json.dumps({
+        "filename": filename,
+        "title": entry.get("title") or "",
+        "description": entry.get("description") or "",
+        "visibility": entry.get("visibility") or "public",
+        "accountId": account_id,
+    }).encode()
+    print(f"Retrying {filename} on {channel} / {account_id}")
+    req = urllib.request.Request(
+        f"{base}/api/upload/youtube",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            job = json.loads(resp.read().decode())
+    except Exception as exc:
+        print(f"  Failed to start job: {exc}")
+        continue
+    job_id = job.get("jobId")
+    if not job_id:
+        print(f"  Failed to start job: {job}")
+        continue
+    for _ in range(60):
+        time.sleep(3)
+        try:
+            with urllib.request.urlopen(f"{base}/api/upload-progress/{job_id}", timeout=15) as resp:
+                lines = resp.read().decode().splitlines()
+        except Exception:
+            continue
+        last = ""
+        for line in lines:
+            if line.startswith("data: "):
+                last = line[6:]
+        if not last:
+            continue
+        status = json.loads(last).get("status")
+        if status in ("complete", "error"):
+            print(f"  Result: {status}")
+            break
+    time.sleep(20)
 
-  echo "  Waiting 20s before next upload to stay well clear of any rate/quota limits..."
-  sleep 20
-done
-
-echo ""
-echo "Done. Note: 'The_Best_Financial_Advice...clip08' was NOT retried (hit daily quota cap earlier) — check tomorrow."
+print("Done.")
+PY

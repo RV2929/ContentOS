@@ -45,7 +45,7 @@ def _header(step: int, title: str) -> None:
 
 # ── Main pipeline ─────────────────────────────────────────────────────────────
 
-def run(url: str, model_size: str = "base", channel: str = "podcast") -> list[str]:
+def run(url: str, model_size: str = "base", channel: str = "podcast", skip_captions: bool = False) -> list[str]:
     """
     Full pipeline: URL → list of output clip paths.
 
@@ -83,7 +83,19 @@ def run(url: str, model_size: str = "base", channel: str = "podcast") -> list[st
 
     # ── 4. Cut + crop + captions ──────────────────────────────────────────
     _header(4, "Cut, crop to 9:16, burn captions")
-    output_paths = process_clips(video_path, clips_json_path, transcript_path, channel=channel)
+    output_paths = process_clips(
+        video_path, clips_json_path, transcript_path, channel=channel, skip_captions=skip_captions,
+    )
+
+    # Source downloads are large; drop the video as soon as clips exist so disk
+    # usage stays tiny. Transcript/clips JSON are kept only if clipping failed.
+    if output_paths and os.environ.get("DELETE_SOURCE_AFTER_CLIP", "1").strip() not in ("0", "false", "no"):
+        try:
+            if os.path.exists(video_path):
+                os.unlink(video_path)
+                print(f"  Deleted source download: {os.path.basename(video_path)}")
+        except OSError as exc:
+            print(f"  Warning: could not delete source download ({exc})")
 
     # ── 5. Generate titles & schedule uploads ────────────────────────────────
     if output_paths:
@@ -114,10 +126,13 @@ def _sync_to_github(label: str = "update") -> None:
     Write clips-data.json from current state/schedule/clips, then git push
     so the Vercel dashboard reads fresh data from GitHub.
     """
+    if os.environ.get("SYNC_TO_GITHUB", "1").strip().lower() in ("0", "false", "no"):
+        return
     try:
-        clips_dir     = DASHBOARD_DIR.parent / "clips"
-        state_file    = DASHBOARD_DIR / "state.json"
-        sched_file    = DASHBOARD_DIR / "schedule.json"
+        from paths import clips_base_dir, data_dir
+        clips_dir     = clips_base_dir()
+        state_file    = data_dir() / "state.json"
+        sched_file    = data_dir() / "schedule.json"
         thumbs_dir    = DASHBOARD_DIR / "public" / "thumbnails"
         out_file      = DASHBOARD_DIR / "public" / "clips-data.json"
 
@@ -155,10 +170,11 @@ def _sync_to_github(label: str = "update") -> None:
                 "thumbnailPath": f"/thumbnails/{stem}.jpg" if (thumbs_dir / f"{stem}.jpg").exists() else None,
             })
 
-        out_file.write_text(json.dumps({
+        from json_io import atomic_write_json
+        atomic_write_json(out_file, {
             "lastUpdated": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
             "clips": clips,
-        }, indent=2))
+        })
 
         subprocess.run(
             ["git", "add", "public/clips-data.json", "public/thumbnails/"],
@@ -313,7 +329,10 @@ def _schedule_clips(
 
     channel = normalize_channel(channel)
 
-    schedule_file = schedule_path or os.path.join(os.path.dirname(__file__), "dashboard", "schedule.json")
+    from paths import schedule_file as default_schedule_file
+    from json_io import atomic_write_json, load_json
+
+    schedule_file = schedule_path or str(default_schedule_file())
     try:
         with open(schedule_file, "r", encoding="utf-8") as f:
             schedule = json.load(f)
@@ -390,8 +409,7 @@ def _schedule_clips(
         newly_scheduled.append((filename, scheduled_at, meta["clip_index"]))
 
     try:
-        with open(schedule_file, "w", encoding="utf-8") as f:
-            json.dump(schedule, f, indent=2)
+        atomic_write_json(schedule_file, schedule)
     except OSError as exc:
         print(f"  Warning: could not write schedule — {exc}")
         return
@@ -433,6 +451,7 @@ if __name__ == "__main__":
     url = args[0]
     model_size = "base"
     channel = "podcast"
+    skip_captions = False
 
     i = 1
     while i < len(args):
@@ -443,9 +462,12 @@ if __name__ == "__main__":
         elif flag == "--channel" and i + 1 < len(args):
             channel = args[i + 1]
             i += 2
+        elif flag == "--skip-captions":
+            skip_captions = True
+            i += 1
         else:
             print(f"Unknown argument: {flag}")
             _usage()
             sys.exit(1)
 
-    run(url, model_size=model_size, channel=channel)
+    run(url, model_size=model_size, channel=channel, skip_captions=skip_captions)

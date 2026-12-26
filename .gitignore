@@ -12,10 +12,12 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+.pytest_cache/
 
 # ── Secrets & local config ────────────────────────────────────────────────────
 .env
 .env*
+!.env.example
 
 # ── Dashboard — runtime state (local only, never commit) ──────────────────────
 dashboard/node_modules/
@@ -31,6 +33,15 @@ dashboard/queue.json
 dashboard/performance.jsonl
 dashboard/performance-state.json
 dashboard/performance.log
+dashboard/alerts.log
+
+# ── Runtime junk ──────────────────────────────────────────────────────────────
+tunnel.log
+tunnel-url.txt
+.cloudflared.pid
+*.bak
+*.tmp
+.*.tmp
 
 # ── macOS ─────────────────────────────────────────────────────────────────────
 .DS_Store

@@ -11,7 +11,8 @@ import re
 import json
 import subprocess
 import tempfile
-import imageio_ffmpeg
+
+from paths import clips_base_dir, ffmpeg_bin, resolve_font_name, resolve_font_path, resolve_fonts_dir, thumbnails_dir
 
 try:
     import cv2 as _cv2
@@ -19,8 +20,8 @@ try:
 except ImportError:
     _OPENCV = False
 
-FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
-CLIPS_DIR = os.path.join(os.path.dirname(__file__), "clips")
+FFMPEG = ffmpeg_bin()
+CLIPS_DIR = str(clips_base_dir())
 SOUNDS_DIR = os.path.join(os.path.dirname(__file__), "sounds")
 
 
@@ -29,7 +30,7 @@ def clips_dir_for(channel: str = "podcast") -> str:
     channel = channel if channel in ("podcast", "football", "streamers") else "podcast"
     return os.path.join(CLIPS_DIR, channel)
 
-THUMBNAILS_DIR = os.path.join(os.path.dirname(__file__), "dashboard", "public", "thumbnails")
+THUMBNAILS_DIR = str(thumbnails_dir())
 _WHOOSH_PATH = os.path.join(SOUNDS_DIR, "whoosh.wav")
 _IMPACT_PATH = os.path.join(SOUNDS_DIR, "impact.wav")
 
@@ -45,7 +46,9 @@ FACE_CROP_EXPAND = 2.0
 # Brand watermark burned into every clip, three times (top/middle/bottom) so
 # cropping any one band still leaves the mark visible elsewhere in the frame.
 WATERMARK_TEXT = "@Clipperz29"
-WATERMARK_FONT = "/System/Library/Fonts/Supplemental/Arial.ttf"
+WATERMARK_FONT = resolve_font_path()
+ASS_FONT_NAME = resolve_font_name()
+HOOK_TITLE_SECONDS = float(os.environ.get("HOOK_TITLE_SECONDS", "3"))
 
 
 def _watermark_filter(in_label: str, out_label: str) -> str:
@@ -101,8 +104,8 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Caption,Arial,90,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,2,0,1,5,2,2,40,40,480,1
-Style: Title,Arial,72,&H0000FFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,8,40,40,420,1
+Style: Caption,{ASS_FONT_NAME},90,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,2,0,1,5,2,2,40,40,160,1
+Style: Title,{ASS_FONT_NAME},72,&H0000FFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,8,40,40,420,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -130,7 +133,13 @@ def _split_emoji_suffix(text: str) -> tuple[str, str]:
     return s[:i].rstrip(), s[i:].strip()
 
 
-def _build_ass(words: list[dict], title: str, clip_start: float, clip_end: float) -> str:
+def _build_ass(
+    words: list[dict],
+    title: str,
+    clip_start: float,
+    clip_end: float,
+    skip_captions: bool = False,
+) -> str:
     """
     Return ASS subtitle content with karaoke-style yellow word highlighting.
 
@@ -163,13 +172,18 @@ def _build_ass(words: list[dict], title: str, clip_start: float, clip_end: float
 
     events = [_ASS_HEADER.rstrip()]
 
-    # Hook title — shown for the full clip duration at the top.
+    # Hook title — shown only for the first few seconds so it does not sit
+    # on top of the rest of the clip.
     if title:
         text_part, _ = _split_emoji_suffix(title)
         title_content = _ass_escape(text_part)
+        title_end = min(clip_dur, HOOK_TITLE_SECONDS)
         events.append(
-            f"Dialogue: 0,{_fmt_ass_time(0)},{_fmt_ass_time(clip_dur)},Title,,0,0,0,,{title_content}"
+            f"Dialogue: 0,{_fmt_ass_time(0)},{_fmt_ass_time(title_end)},Title,,0,0,0,,{title_content}"
         )
+
+    if skip_captions:
+        return "\n".join(events) + "\n"
 
     # Split into display groups and emit one Dialogue event per word transition.
     groups = [clip_words[i:i + _WORDS_PER_LINE] for i in range(0, len(clip_words), _WORDS_PER_LINE)]
@@ -209,7 +223,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Commentary,Arial,64,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,5,80,80,0,1
+Style: Commentary,{ASS_FONT_NAME},64,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,5,80,80,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -419,7 +433,9 @@ def cut_and_crop(
 
     if ass_path:
         esc = ass_path.replace("\\", "\\\\").replace(":", "\\:")
-        video_fc += f";[wm]subtitles='{esc}':fontsdir='/Users/rajvi/Library/Fonts'[vout]"
+        fonts_dir = resolve_fonts_dir().replace("\\", "\\\\").replace(":", "\\:")
+        fonts_arg = f":fontsdir='{fonts_dir}'" if fonts_dir else ""
+        video_fc += f";[wm]subtitles='{esc}'{fonts_arg}[vout]"
         v_map = "[vout]"
     else:
         v_map = "[wm]"
@@ -525,7 +541,9 @@ def _build_intro_clip(
 
         try:
             esc = ass_path.replace("\\", "\\\\").replace(":", "\\:")
-            video_fc += f";[wm]subtitles='{esc}':fontsdir='/Users/rajvi/Library/Fonts'[vout]"
+            fonts_dir = resolve_fonts_dir().replace("\\", "\\\\").replace(":", "\\:")
+            fonts_arg = f":fontsdir='{fonts_dir}'" if fonts_dir else ""
+            video_fc += f";[wm]subtitles='{esc}'{fonts_arg}[vout]"
 
             cmd = [
                 FFMPEG, "-y",
@@ -624,6 +642,7 @@ def process_clips(
     transcript_path: str | None = None,
     channel: str = "podcast",
     clip_label: str = "clip",
+    skip_captions: bool = False,
 ) -> list[str]:
     """
     Read clips JSON and produce cropped MP4s in clips/<channel>/.
@@ -676,8 +695,11 @@ def process_clips(
 
         # Write a per-clip ASS subtitle file whenever we have captions or a title.
         ass_path = None
+        clip_skip = skip_captions or bool(clip.get("skipCaptions") or clip.get("skip_captions"))
         if transcript_words or title:
-            ass_content = _build_ass(transcript_words, title, start, end)
+            ass_content = _build_ass(
+                transcript_words, title, start, end, skip_captions=clip_skip,
+            )
             fd, ass_path = tempfile.mkstemp(suffix=".ass", prefix=f"contentos_clip{i:02d}_")
             with os.fdopen(fd, "w", encoding="utf-8") as af:
                 af.write(ass_content)
@@ -747,6 +769,7 @@ if __name__ == "__main__":
         idx = sys.argv.index("--channel")
         if idx + 1 < len(sys.argv):
             cli_channel = sys.argv[idx + 1]
+    skip_captions = "--skip-captions" in sys.argv
 
     if not os.path.exists(video):
         print(f"Error: video not found: {video}")
@@ -756,7 +779,7 @@ if __name__ == "__main__":
         sys.exit(1)
 
     print(f"Processing clips from: {os.path.basename(video)}")
-    paths = process_clips(video, clips_json, channel=cli_channel)
+    paths = process_clips(video, clips_json, channel=cli_channel, skip_captions=skip_captions)
 
     if paths:
         print(f"\n✓ {len(paths)} clip(s) saved to: {clips_dir_for(cli_channel)}")

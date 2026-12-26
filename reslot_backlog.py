@@ -21,9 +21,11 @@ import shutil
 import sys
 from pathlib import Path
 
+from json_io import atomic_write_json, load_json
+from paths import data_dir
 from scheduler_queue import allocate_slots, normalize_channel
 
-DASHBOARD_DIR = Path(__file__).parent / "dashboard"
+DASHBOARD_DIR = data_dir()
 
 
 def main() -> None:
@@ -75,7 +77,7 @@ def main() -> None:
             if fresh.get(filename, {}).get("status") == "pending":
                 fresh[filename]["scheduledAt"] = schedule[filename]["scheduledAt"]
 
-    schedule_file.write_text(json.dumps(fresh, indent=2))
+    atomic_write_json(schedule_file, fresh)
     print(f"\nRe-slotted {total} clip(s). Backup saved to {backup.name}.")
 
 

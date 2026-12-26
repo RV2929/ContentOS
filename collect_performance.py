@@ -29,11 +29,13 @@ from pathlib import Path
 
 import requests
 
+from paths import credentials_file, data_dir
+
 ROOT = Path(__file__).parent
-DASHBOARD_DIR = ROOT / "dashboard"
+DASHBOARD_DIR = data_dir()
 SCHEDULE_FILE = DASHBOARD_DIR / "schedule.json"
 CONFIG_FILE = DASHBOARD_DIR / "config.json"
-CREDENTIALS_FILE = DASHBOARD_DIR / "yt-credentials.json"
+CREDENTIALS_FILE = credentials_file()
 PERFORMANCE_FILE = DASHBOARD_DIR / "performance.jsonl"
 
 YT_VIDEOS_API = "https://www.googleapis.com/youtube/v3/videos"
@@ -55,7 +57,8 @@ def _load_env() -> None:
 
 _load_env()
 
-import buffer_poster as bp  # noqa: E402 — needs .env loaded first for BUFFER_ACCESS_TOKEN
+import instagram_poster as ig  # noqa: E402 — needs .env loaded first
+import buffer_poster as bp  # noqa: E402 — legacy helpers only
 
 
 def log(msg: str) -> None:
@@ -118,7 +121,26 @@ def yt_fetch_stats(access_token: str, video_ids: list[str]) -> dict[str, dict]:
     return out
 
 
-# ── Buffer (Instagram / TikTok) ──────────────────────────────────────────
+def ig_fetch_media_stats(media_id: str) -> dict:
+    body = ig._request(
+        "GET",
+        ig.graph_url(media_id),
+        params={
+            "fields": "id,permalink,like_count,comments_count,play_count,view_count",
+            "access_token": ig.ig_access_token(),
+        },
+        timeout=30,
+        retries=2,
+    )
+    return {
+        "permalink": body.get("permalink") or "",
+        "likes": body.get("like_count"),
+        "comments": body.get("comments_count"),
+        "views": body.get("play_count") or body.get("view_count"),
+    }
+
+
+# ── Legacy Buffer helpers (unused by the default Instagram path) ──────────
 
 POSTS_QUERY = """
 query GetPosts($input: PostsInput!, $first: Int, $after: String) {
@@ -267,45 +289,41 @@ def main() -> None:
                 })
                 counts["youtube"] += 1
 
-    # ── Instagram / TikTok (via Buffer) ──
-    if not bp.BUFFER_TOKEN:
-        log("Buffer: BUFFER_ACCESS_TOKEN not set — skipping Instagram/TikTok collection")
+    # ── Instagram (direct Graph API) ──
+    if not ig.ig_access_token():
+        log("Instagram: IG_ACCESS_TOKEN not set — skipping Instagram collection")
     else:
-        for platform, status_key, id_key, no_id_key, no_metrics_key in [
-            ("instagram", "bufferStatus", "bufferPostId", "instagram_no_id", "instagram_no_metrics"),
-            ("tiktok", "tiktokBufferStatus", "tiktokBufferPostId", "tiktok_no_id", "tiktok_no_metrics"),
-        ]:
-            entries = [(fn, e) for fn, e in schedule.items()
-                       if e.get(status_key) == "done" and (fn, platform) not in existing]
-            if not entries:
+        entries = [(fn, e) for fn, e in schedule.items()
+                   if e.get("bufferStatus") == "done" and (fn, "instagram") not in existing]
+        for fn, e in entries:
+            post_id = e.get("bufferPostId")
+            if not post_id:
+                skipped["instagram_no_id"] += 1
                 continue
             try:
-                posts = buffer_fetch_posts(platform)
+                stats = ig_fetch_media_stats(post_id)
             except Exception as exc:
-                log(f"Buffer: {platform} fetch failed ({exc}) — skipping {platform} collection")
+                log(f"Instagram: stats fetch failed for {post_id} ({exc})")
+                skipped["instagram_no_metrics"] += 1
                 continue
-            for fn, e in entries:
-                post_id = e.get(id_key)
-                if not post_id:
-                    skipped[no_id_key] += 1
-                    continue
-                node = posts.get(post_id)
-                if not node or node.get("metrics") is None:
-                    skipped[no_metrics_key] += 1
-                    continue
-                rows.append({
-                    "date": today,
-                    "filename": fn,
-                    "batchId": e.get("batchId"),
-                    "channel": e.get("channel"),
-                    "platform": platform,
-                    "postId": post_id,
-                    "postedAt": node.get("sentAt"),
-                    "externalLink": node.get("externalLink"),
-                    **extract_metrics(node.get("metrics")),
-                    "collectedAt": collected_at,
-                })
-                counts[platform] += 1
+            if not stats:
+                skipped["instagram_no_metrics"] += 1
+                continue
+            rows.append({
+                "date": today,
+                "filename": fn,
+                "batchId": e.get("batchId"),
+                "channel": e.get("channel"),
+                "platform": "instagram",
+                "postId": post_id,
+                "postedAt": e.get("bufferDoneAt") or e.get("scheduledAt"),
+                "externalLink": stats.get("permalink") or "",
+                "views": stats.get("views"),
+                "likes": stats.get("likes"),
+                "comments": stats.get("comments"),
+                "collectedAt": collected_at,
+            })
+            counts["instagram"] += 1
 
     if args.dry_run:
         print(json.dumps(rows, indent=2))

@@ -1265,9 +1265,9 @@ async function loadConnectionStatus() {
   for (const a of data.youtube || []) {
     if (!a.connected) problems.push(`YouTube "${a.name}" disconnected`);
   }
-  for (const c of data.buffer || []) {
+  for (const c of data.instagram || data.buffer || []) {
     const label = c.platform === 'tiktok' ? 'TikTok' : 'Instagram';
-    if (!c.connected) problems.push(`${label} (Buffer) "${c.name}" disconnected`);
+    if (!c.connected) problems.push(`${label} "${c.name}" disconnected`);
   }
 
   const banner = document.getElementById('connection-banner');
@@ -1342,7 +1342,7 @@ function renderClips() {
       <div class="empty-state">
         <h2>${currentFilter === 'all' ? 'No clips found' : `No ${currentFilter} clips`}</h2>
         <p>${currentFilter === 'all'
-          ? 'Add video files to ~/Desktop/ContentOS/clips/'
+          ? 'Add video files to the clips/ folder'
           : 'Try a different filter above.'}</p>
       </div>`;
     return;
@@ -1373,7 +1373,7 @@ function readonlyCardHTML(clip) {
     ? `<div class="sched-time">⏰ ${formatSchedTime(scheduledAt)}</div>`
     : '';
 
-  const bufferLabels = { pending: '⬡ Buffer: queued', uploading: '⬡ Buffer: sending…', done: '✓ Queued on Buffer', failed: '✕ Buffer failed' };
+  const bufferLabels = { pending: '⬡ Instagram: queued', uploading: '⬡ Instagram: sending…', done: '✓ Posted to Instagram', failed: '✕ Instagram failed' };
   const bufferRow = bufferStatus
     ? `<div class="buffer-badge buffer-${bufferStatus} js-buffer-row">${bufferLabels[bufferStatus] || bufferStatus}</div>`
     : `<div class="buffer-badge js-buffer-row" style="display:none"></div>`;
@@ -1561,11 +1561,11 @@ function setupBottomEvents(el, filename) {
   el.querySelector('.act-upload-buffer')?.addEventListener('click', async (e) => {
     if (e.currentTarget.disabled) return;
     const result = await api('POST', '/api/upload/buffer', { filename });
-    if (result.error) { toast('Buffer: ' + result.error); return; }
+    if (result.error) { toast('Instagram: ' + result.error); return; }
     const c = allClips.find(c => c.filename === filename);
     if (c) c.bufferStatus = 'uploading';
     patchCard(filename, c?.status || 'ready');
-    toast('Sending to Buffer…');
+    toast('Publishing Instagram Reel…');
   });
 
   el.querySelector('.act-cancel-sched')?.addEventListener('click', async () => {
