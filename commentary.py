@@ -3,8 +3,8 @@ Step 3.5 — Generate original spoken commentary for TikTok clips.
 
 For each ~62s TikTok clip, asks Claude for a short (5-10s) commentary line that
 references a specific, verifiable detail from that clip's own transcript
-excerpt (not a generic reaction), then synthesizes it to speech with macOS's
-built-in `say` command. The result is prepended as an intro segment by
+excerpt (not a generic reaction), then synthesizes it to speech with a local TTS engine (`espeak-ng` on Linux,
+or macOS `say` when available). The result is prepended as an intro segment by
 clipper.py, giving TikTok's Creator Rewards "adds new ideas" review something
 concrete and original to point to, beyond the reused source footage.
 """
@@ -88,11 +88,39 @@ Reply ONLY with valid JSON: {{"commentary": "...", "quoted_reference": "<the exa
     return None
 
 
+def _synthesize_speech(commentary: str, index: int) -> str | None:
+    """Write spoken commentary to a temp audio file. Returns the path or None."""
+    if sys_which("say"):
+        fd, audio_path = tempfile.mkstemp(suffix=".aiff", prefix=f"contentos_commentary{index:02d}_")
+        os.close(fd)
+        r = subprocess.run(["say", "-v", VOICE, "-o", audio_path, commentary], capture_output=True)
+        if r.returncode == 0 and os.path.exists(audio_path) and os.path.getsize(audio_path) > 0:
+            return audio_path
+        if os.path.exists(audio_path):
+            os.unlink(audio_path)
+
+    espeak = sys_which("espeak-ng") or sys_which("espeak")
+    if espeak:
+        fd, audio_path = tempfile.mkstemp(suffix=".wav", prefix=f"contentos_commentary{index:02d}_")
+        os.close(fd)
+        r = subprocess.run([espeak, "-w", audio_path, commentary], capture_output=True)
+        if r.returncode == 0 and os.path.exists(audio_path) and os.path.getsize(audio_path) > 0:
+            return audio_path
+        if os.path.exists(audio_path):
+            os.unlink(audio_path)
+    return None
+
+
+def sys_which(name: str) -> str | None:
+    from shutil import which
+    return which(name)
+
+
 def add_commentary(clips: list[dict]) -> list[dict]:
     """
     Populate clip["commentary_text"] and clip["commentary_audio_path"] for each
     TikTok clip that has a transcript_excerpt, using a Claude commentary line
-    grounded in that excerpt and synthesized to speech via macOS `say`.
+    grounded in that excerpt and synthesized to speech via a local TTS engine.
 
     Clips where a grounded line can't be produced after retries, or where TTS
     fails, are left without these fields — clipper.py skips the intro for those
@@ -109,13 +137,9 @@ def add_commentary(clips: list[dict]) -> list[dict]:
             print(f"    ✗ Could not produce a grounded commentary line — skipping intro for this clip")
             continue
 
-        fd, audio_path = tempfile.mkstemp(suffix=".aiff", prefix=f"contentos_commentary{i:02d}_")
-        os.close(fd)
-        r = subprocess.run(["say", "-v", VOICE, "-o", audio_path, commentary], capture_output=True)
-        if r.returncode != 0:
+        audio_path = _synthesize_speech(commentary, i)
+        if not audio_path:
             print(f"    ✗ TTS synthesis failed — skipping intro for this clip")
-            if os.path.exists(audio_path):
-                os.unlink(audio_path)
             continue
 
         clip["commentary_text"] = commentary

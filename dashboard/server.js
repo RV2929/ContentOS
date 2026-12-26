@@ -5,15 +5,50 @@ const { exec, spawn } = require('child_process');
 const { promisify } = require('util');
 const execAsync = promisify(exec);
 const { google } = require('googleapis');
+const { loadJSON, saveJSON } = require('./lib/jsonStore');
+const { extractVideoId, findDuplicateQueueItem } = require('./lib/queueGuard');
+const {
+  CONTENTOS_DIR,
+  dataDir,
+  clipsBaseDir,
+  downloadsDir,
+  pythonBin,
+  publicBaseUrl,
+} = require('./lib/paths');
+const {
+  normalizeChannel,
+  accountIdForChannel,
+  classifyUploadError,
+  recoverStuckSchedule,
+  deferChannelUntilTomorrow,
+  applyTransientRetry,
+  shouldDeleteClip,
+  instagramReady,
+} = require('./lib/schedulerLogic');
+
+function loadDotEnv() {
+  const envPath = path.join(CONTENTOS_DIR, '.env');
+  if (!fs.existsSync(envPath)) return;
+  for (const line of fs.readFileSync(envPath, 'utf8').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#') || !trimmed.includes('=')) continue;
+    const idx = trimmed.indexOf('=');
+    const key = trimmed.slice(0, idx).trim();
+    const value = trimmed.slice(idx + 1).trim().replace(/^['"]|['"]$/g, '');
+    if (key && process.env[key] == null) process.env[key] = value;
+  }
+}
+loadDotEnv();
 
 const app = express();
 app.use(express.json());
 const PORT = process.env.PORT || 3000;
-// PUBLIC_URL is set when running behind a tunnel (e.g. https://contentos.yourdomain.com).
+// PUBLIC_URL / VIDEO_BASE_URL is the permanent HTTPS origin (Railway domain).
 // Falls back to localhost for local-only use.
-const PUBLIC_URL = process.env.PUBLIC_URL || `http://localhost:${PORT}`;
+const PUBLIC_URL = publicBaseUrl(PORT);
 // Clips are split by channel to keep storage organized: clips/podcast/, clips/football/, clips/streamers/.
-const CLIPS_BASE_DIR = path.join(process.env.HOME, 'Desktop', 'ContentOS', 'clips');
+const CLIPS_BASE_DIR = clipsBaseDir();
+const DATA_DIR = dataDir();
 function clipsDirFor(channel) {
   return path.join(CLIPS_BASE_DIR, normalizeChannel(channel));
 }
@@ -59,31 +94,32 @@ function listAllClipFiles() {
   return found;
 }
 
-const STATE_FILE = path.join(__dirname, 'state.json');
-const CONFIG_FILE = path.join(__dirname, 'config.json');
-const CREDENTIALS_FILE = path.join(__dirname, 'yt-credentials.json');
-const LEGACY_TOKENS_FILE = path.join(__dirname, 'yt-tokens.json');
+const STATE_FILE = path.join(DATA_DIR, 'state.json');
+const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
+const CREDENTIALS_FILE = path.join(DATA_DIR, 'yt-credentials.json');
+const LEGACY_TOKENS_FILE = path.join(DATA_DIR, 'yt-tokens.json');
 // Each connected YouTube channel gets its own token file so multiple accounts
 // can be authorized and used simultaneously.
 function tokensFileFor(accountId) {
-  return path.join(__dirname, `yt-tokens-${accountId}.json`);
+  return path.join(DATA_DIR, `yt-tokens-${accountId}.json`);
 }
-const SCHEDULE_FILE  = path.join(__dirname, 'schedule.json');
-const QUEUE_FILE     = path.join(__dirname, 'queue.json');
+const SCHEDULE_FILE  = path.join(DATA_DIR, 'schedule.json');
+const QUEUE_FILE     = path.join(DATA_DIR, 'queue.json');
 const QUEUE_DATA_FILE = path.join(__dirname, 'public', 'queue-data.json');
-const CONTENTOS_DIR      = path.join(__dirname, '..');
 const RUN_SH             = path.join(CONTENTOS_DIR, 'run.sh');
-const VENV_PYTHON        = path.join(CONTENTOS_DIR, 'venv', 'bin', 'python');
-const BUFFER_POSTER      = path.join(CONTENTOS_DIR, 'buffer_poster.py');
+const VENV_PYTHON        = pythonBin();
+const INSTAGRAM_POSTER   = path.join(CONTENTOS_DIR, 'instagram_poster.py');
 const PERFORMANCE_COLLECTOR   = path.join(CONTENTOS_DIR, 'collect_performance.py');
-const PERFORMANCE_STATE_FILE  = path.join(__dirname, 'performance-state.json');
-const ALERTS_LOG_FILE         = path.join(__dirname, 'alerts.log');
-const CONNECTION_STATE_FILE   = path.join(__dirname, 'connection-check-state.json');
-const PIPELINE_ERROR_STATE_FILE = path.join(__dirname, 'pipeline-error-check-state.json');
-const DOWNLOADS_DIR             = path.join(CONTENTOS_DIR, 'downloads');
-const CLEANUP_HOLD_MS           = 24 * 60 * 60 * 1000; // 24 hours
-const PERFORMANCE_LOG_FILE    = path.join(__dirname, 'performance.log');
-const PERFORMANCE_JSONL_FILE  = path.join(__dirname, 'performance.jsonl');
+const PERFORMANCE_STATE_FILE  = path.join(DATA_DIR, 'performance-state.json');
+const ALERTS_LOG_FILE         = path.join(DATA_DIR, 'alerts.log');
+const CONNECTION_STATE_FILE   = path.join(DATA_DIR, 'connection-check-state.json');
+const PIPELINE_ERROR_STATE_FILE = path.join(DATA_DIR, 'pipeline-error-check-state.json');
+const DOWNLOADS_DIR             = downloadsDir();
+const CLEANUP_HOLD_MS           = Number(process.env.CLEANUP_HOLD_MS || 0);
+const DELETE_CLIPS_AFTER_UPLOAD = !['0', 'false', 'no'].includes(String(process.env.DELETE_CLIPS_AFTER_UPLOAD || '1').toLowerCase());
+const PERFORMANCE_LOG_FILE    = path.join(DATA_DIR, 'performance.log');
+const PERFORMANCE_JSONL_FILE  = path.join(DATA_DIR, 'performance.jsonl');
+const pausedAccounts = new Set();
 
 // youtube (full scope) is required for both videos.insert and videos.update (cross-linking)
 const SCOPES = [
@@ -97,20 +133,7 @@ const DEFAULT_CONFIG = {
   ]
 };
 
-// Which YouTube account each channel tab uploads to.
-const CHANNEL_ACCOUNT_MAP = {
-  podcast:   'yo-1782235160731', // Clipperz29
-  football:  'yo-1783518807860', // Footy29
-  streamers: 'yo-1783880594361', // kickclips2929
-};
-function accountIdForChannel(channel) {
-  return CHANNEL_ACCOUNT_MAP[channel] || CHANNEL_ACCOUNT_MAP.podcast;
-}
-function normalizeChannel(channel) {
-  if (channel === 'football') return 'football';
-  if (channel === 'streamers') return 'streamers';
-  return 'podcast';
-}
+// Channel → YouTube account mapping lives in lib/schedulerLogic.js.
 
 // In-memory upload jobs: jobId → { status, percent, filename, videoId?, error? }
 const uploadJobs = new Map();
@@ -119,10 +142,7 @@ const uploadJobs = new Map();
 const schedulingInProgress = new Set();
 // Upload start times — used to detect stuck entries (> 30 min)
 const schedulingStartedAt = new Map();
-// Epoch ms when the last YT upload finished — Buffer skips for 2 min after
-let lastYtDoneAt = 0;
-
-// Filenames currently being sent to Buffer
+// Filenames currently being sent to Instagram
 const bufferInProgress = new Set();
 
 // ── GitHub sync ───────────────────────────────────────────────────────────────
@@ -134,6 +154,7 @@ const CLIPS_DATA_FILE = path.join(__dirname, 'public', 'clips-data.json');
 let _syncTimer = null;
 
 function scheduleSyncToGitHub(reason) {
+  if (['0', 'false', 'no'].includes(String(process.env.SYNC_TO_GITHUB || '1').toLowerCase())) return;
   if (_syncTimer) clearTimeout(_syncTimer);
   _syncTimer = setTimeout(() => {
     _syncTimer = null;
@@ -167,10 +188,7 @@ async function syncToGitHub(label) {
       };
     });
 
-    fs.writeFileSync(
-      CLIPS_DATA_FILE,
-      JSON.stringify({ lastUpdated: new Date().toISOString(), clips }, null, 2),
-    );
+    saveJSON(CLIPS_DATA_FILE, { lastUpdated: new Date().toISOString(), clips });
 
     await execAsync('git add public/clips-data.json public/thumbnails/ public/queue-data.json', { cwd: __dirname });
     try {
@@ -201,43 +219,39 @@ function updateQueueItem(id, updates) {
 
 function writeQueueData() {
   const q = loadQueue();
-  fs.writeFileSync(QUEUE_DATA_FILE, JSON.stringify(q, null, 2));
-}
-
-// Extracts the YouTube video ID from any standard URL format.
-// Returns null if it cannot be determined.
-function extractVideoId(url) {
-  try {
-    const u = new URL(url);
-    const host = u.hostname.replace(/^www\./, '');
-    if (host === 'youtu.be') return u.pathname.slice(1).split('?')[0] || null;
-    if (host === 'youtube.com' || host === 'm.youtube.com') {
-      if (u.pathname.startsWith('/shorts/')) return u.pathname.slice(8).split('/')[0] || null;
-      if (u.pathname.startsWith('/live/'))   return u.pathname.slice(6).split('/')[0] || null;
-      return u.searchParams.get('v') || null;
-    }
-  } catch { /* ignore malformed URLs */ }
-  return null;
+  saveJSON(QUEUE_DATA_FILE, q);
 }
 
 // GET /api/queue — full queue state
 app.get('/api/queue', (req, res) => res.json(loadQueue()));
 
+app.get('/api/health', (req, res) => {
+  res.json({ ok: true, service: 'ContentOS', publicUrl: PUBLIC_URL });
+});
+
 // POST /api/queue — add a URL
 app.post('/api/queue', (req, res) => {
-  const { url, channel } = req.body || {};
+  const { url, channel, skipCaptions } = req.body || {};
   if (!url || !/^https?:\/\//i.test(url.trim())) {
     return res.status(400).json({ error: 'Valid YouTube URL required' });
   }
 
   const trimmed = url.trim();
-  const newId   = extractVideoId(trimmed);
   const q       = loadQueue();
+  const duplicate = findDuplicateQueueItem(q, trimmed);
+  if (duplicate) {
+    return res.status(409).json({
+      error: 'URL already queued or processed',
+      id: duplicate.id,
+      status: duplicate.status,
+    });
+  }
 
   const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   q.queue.push({
     id, url: trimmed, title: '', status: 'queued',
     channel: normalizeChannel(channel),
+    skipCaptions: !!skipCaptions,
     addedAt: new Date().toISOString(), startedAt: null,
     completedAt: null, clipsCount: 0, batchId: null, error: null,
   });
@@ -276,6 +290,7 @@ async function processQueue() {
   queueBusy = true;
   const { id, url } = next;
   const channel = normalizeChannel(next.channel);
+  const skipCaptions = !!next.skipCaptions;
   console.log(`[queue] Starting: ${url} (channel: ${channel})`);
 
   try {
@@ -287,7 +302,9 @@ async function processQueue() {
     const schedBefore = new Set(Object.keys(loadSchedule()));
 
     await new Promise((resolve, reject) => {
-      const proc = spawn('/bin/zsh', [RUN_SH, url, '--channel', channel], { cwd: CONTENTOS_DIR });
+      const runArgs = [RUN_SH, url, '--channel', channel];
+      if (skipCaptions) runArgs.push('--skip-captions');
+      const proc = spawn('bash', runArgs, { cwd: CONTENTOS_DIR });
       let stderr = '';
 
       proc.stdout.on('data', chunk => {
@@ -352,19 +369,19 @@ function markQueueBatchDone(batchId) {
   if (changed) { saveQueue(q); console.log('[queue] Reset stuck items to queued'); }
 })();
 
+(function recoverStuckScheduleEntries() {
+  const sched = loadSchedule();
+  const { changed } = recoverStuckSchedule(sched);
+  if (changed) {
+    saveSchedule(sched);
+    console.log('[scheduler] Reset stuck uploading entries to pending');
+  }
+})();
+
 // ── Batch IDs currently being cross-linked (prevents duplicate runs) ──────────
 const crossLinkInProgress = new Set();
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
-
-function loadJSON(file, fallback) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
-  catch { return fallback; }
-}
-
-function saveJSON(file, data) {
-  fs.writeFileSync(file, JSON.stringify(data, null, 2));
-}
 
 function saveSchedule(data) {
   if (Array.isArray(data) || typeof data !== 'object' || data === null) {
@@ -425,7 +442,32 @@ function loadSchedule() {
   return loadJSON(SCHEDULE_FILE, {});
 }
 
+function materializeCredentialsFromEnv() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const credsJson = (process.env.YT_CREDENTIALS_JSON || '').trim();
+  if (credsJson && !fs.existsSync(CREDENTIALS_FILE)) {
+    try { saveJSON(CREDENTIALS_FILE, JSON.parse(credsJson)); }
+    catch (err) { console.error('[auth] YT_CREDENTIALS_JSON is not valid JSON:', err.message); }
+  }
+  const tokensJson = (process.env.YT_TOKENS_JSON || '').trim();
+  if (tokensJson) {
+    try {
+      const parsed = JSON.parse(tokensJson);
+      for (const [accountId, tokens] of Object.entries(parsed)) {
+        const dest = tokensFileFor(accountId);
+        if (!fs.existsSync(dest)) saveJSON(dest, tokens);
+      }
+    } catch (err) {
+      console.error('[auth] YT_TOKENS_JSON is not valid JSON:', err.message);
+    }
+  }
+}
+materializeCredentialsFromEnv();
+
 function loadCredentials() {
+  const envId = (process.env.YT_CLIENT_ID || '').trim();
+  const envSecret = (process.env.YT_CLIENT_SECRET || '').trim();
+  if (envId && envSecret) return { client_id: envId, client_secret: envSecret };
   const raw = loadJSON(CREDENTIALS_FILE, null);
   if (!raw) return null;
   // Support { installed: {...} }, { web: {...} }, or flat { client_id, client_secret }
@@ -614,6 +656,7 @@ app.get('/auth/youtube/callback', async (req, res) => {
   try {
     const { tokens } = await getOAuthClient().getToken(code);
     saveJSON(tokensFileFor(state), tokens);
+    pausedAccounts.delete(state);
     res.redirect('/?yt_connected=' + encodeURIComponent(state));
   } catch (e) {
     res.redirect('/?yt_error=' + encodeURIComponent(e.message));
@@ -690,20 +733,19 @@ app.delete('/api/youtube/disconnect/:accountId', (req, res) => {
 
 // ── Upload ────────────────────────────────────────────────────────────────────
 
-app.post('/api/upload/buffer', (req, res) => {
+function handleInstagramUpload(req, res) {
   const { filename } = req.body;
   if (!filename) return res.status(400).json({ error: 'filename required' });
 
   const filePath = resolveClipPath(filename);
   if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'Clip not found' });
 
-  const bufferToken = readBufferToken();
-  if (!bufferToken) return res.status(400).json({ error: 'BUFFER_ACCESS_TOKEN not set in .env' });
+  if (!instagramConfigured()) {
+    return res.status(400).json({ error: 'IG_USER_ID and IG_ACCESS_TOKEN must be set' });
+  }
 
-  if (bufferInProgress.has(filename)) return res.status(409).json({ error: 'Already posting to Buffer' });
+  if (bufferInProgress.has(filename)) return res.status(409).json({ error: 'Already posting to Instagram' });
 
-  // Require a fully-scheduled entry (with title + channel) to exist before
-  // allowing a manual Buffer upload.
   const existingEntry = loadSchedule()[filename];
   if (!existingEntry || !existingEntry.title || !existingEntry.channel) {
     return res.status(400).json({
@@ -713,7 +755,7 @@ app.post('/api/upload/buffer', (req, res) => {
   }
 
   const title  = existingEntry.title;
-  const caption = buildBufferCaption(title, existingEntry);
+  const caption = buildInstagramCaption(title, existingEntry);
 
   const s = loadSchedule();
   s[filename].bufferStatus = 'uploading';
@@ -722,30 +764,34 @@ app.post('/api/upload/buffer', (req, res) => {
   bufferInProgress.add(filename);
   res.json({ ok: true });
 
-  doBufferPost(filePath, filename, caption, 'instagram')
+  doInstagramPost(filePath, filename, caption)
     .then((result) => {
       const s2 = loadSchedule();
       if (s2[filename]) {
         s2[filename].bufferStatus = 'done';
+        s2[filename].bufferDoneAt = new Date().toISOString();
         if (result?.updateId) s2[filename].bufferPostId = result.updateId;
         delete s2[filename].bufferError;
         saveSchedule(s2);
       }
-      console.log(`[buffer:instagram] Manual post done: ${filename}`);
-      scheduleSyncToGitHub(`buffer instagram done ${filename}`);
+      console.log(`[instagram] Manual post done: ${filename}`);
+      scheduleSyncToGitHub(`instagram done ${filename}`);
     })
     .catch(err => {
-      console.error(`[buffer:instagram] Manual post failed ${filename}: ${err.message}`);
+      console.error(`[instagram] Manual post failed ${filename}: ${err.message}`);
       const s2 = loadSchedule();
       if (s2[filename]) {
         s2[filename].bufferStatus = 'failed';
         s2[filename].bufferError  = err.message.slice(0, 200);
         saveSchedule(s2);
       }
-      scheduleSyncToGitHub(`buffer instagram failed ${filename}`);
+      scheduleSyncToGitHub(`instagram failed ${filename}`);
     })
     .finally(() => bufferInProgress.delete(filename));
-});
+}
+
+app.post('/api/upload/instagram', handleInstagramUpload);
+app.post('/api/upload/buffer', handleInstagramUpload);
 
 app.post('/api/upload/youtube', (req, res) => {
   const { filename, title, description, visibility, accountId } = req.body;
@@ -812,13 +858,16 @@ async function doUpload(jobId, filePath, filename, meta) {
     state[filename] = { ...(state[filename] || {}), status: 'posted', youtubeId: data.id, ytAccountId: meta.accountId };
     saveJSON(STATE_FILE, state);
 
-    set({ status: 'complete', percent: 100, videoId: data.id });
+    set({ status: 'complete', percent: 100, videoId: data.id, errorKind: null });
   } catch (err) {
     const msg = err?.errors?.[0]?.message || err.message || 'Upload failed';
-    set({ status: 'error', error: msg });
+    const errorKind = classifyUploadError(err);
+    set({ status: 'error', error: msg, errorKind });
 
-    const state = loadJSON(STATE_FILE, {});
-    if (state[filename]) { state[filename].status = 'failed'; saveJSON(STATE_FILE, state); }
+    if (errorKind === 'fatal') {
+      const state = loadJSON(STATE_FILE, {});
+      if (state[filename]) { state[filename].status = 'failed'; saveJSON(STATE_FILE, state); }
+    }
   }
 
   // Keep job result in memory for 10 min so SSE clients can retrieve it
@@ -949,17 +998,10 @@ async function crossLinkBatch(batchId, batch) {
   }
 }
 
-// ── Buffer helpers ────────────────────────────────────────────────────────────
+// ── Instagram helpers ─────────────────────────────────────────────────────────
 
-// Read BUFFER_ACCESS_TOKEN from .env at call time so the server doesn't need
-// a restart after the user fills in their token.
-function readBufferToken() {
-  return readEnvVar('BUFFER_ACCESS_TOKEN');
-}
-
-// Read a single KEY=value out of .env at call time (same lazy-read approach
-// as readBufferToken, so no server restart is needed after editing .env).
 function readEnvVar(key) {
+  if (process.env[key]) return process.env[key];
   try {
     const envPath = path.join(CONTENTOS_DIR, '.env');
     if (!fs.existsSync(envPath)) return '';
@@ -972,41 +1014,26 @@ function readEnvVar(key) {
   return '';
 }
 
-// Checks Instagram/TikTok connection status via Buffer's GraphQL API — the
-// same channels() query buffer_poster.py uses to find channel IDs. Each
-// channel Buffer returns carries an isDisconnected flag directly, so no
-// posting attempt is needed to detect a dropped connection.
-async function getBufferChannelStatuses() {
-  const token = readBufferToken();
-  if (!token) return []; // Buffer not configured — nothing to report
+function instagramConfigured() {
+  return !!(readEnvVar('IG_USER_ID') && readEnvVar('IG_ACCESS_TOKEN'));
+}
 
-  const gqlBuffer = async (query, variables) => {
-    const r = await fetch('https://api.buffer.com', {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify(variables ? { query, variables } : { query }),
+async function getInstagramStatuses() {
+  if (!instagramConfigured()) return [];
+  return new Promise((resolve) => {
+    const proc = spawn(VENV_PYTHON, [INSTAGRAM_POSTER, '--status']);
+    let out = '';
+    proc.stdout.on('data', d => { out += d.toString(); });
+    proc.on('close', () => {
+      try {
+        const parsed = JSON.parse(out.trim().split('\n').pop());
+        resolve([parsed]);
+      } catch {
+        resolve([{ platform: 'instagram', name: 'Instagram', connected: false, error: 'status check failed' }]);
+      }
     });
-    const body = await r.json();
-    if (body.errors) throw new Error(body.errors.map(e => e.message).join('; '));
-    return body.data || {};
-  };
-
-  const orgData = await gqlBuffer(`query { account { organizations { id } } }`);
-  const orgs = orgData.account?.organizations || [];
-  if (!orgs.length) return [];
-
-  const chData = await gqlBuffer(
-    `query($input: ChannelsInput!) { channels(input: $input) { id name service isDisconnected } }`,
-    { input: { organizationId: orgs[0].id } }
-  );
-  const channels = chData.channels || [];
-
-  const igId = readEnvVar('BUFFER_PROFILE_ID');
-  const ig = channels.find(c => (igId ? c.id === igId : c.service?.toLowerCase().includes('instagram')));
-
-  const out = [];
-  if (ig) out.push({ platform: 'instagram', name: ig.name || ig.displayName || 'Instagram', connected: !ig.isDisconnected });
-  return out;
+    proc.on('error', () => resolve([{ platform: 'instagram', name: 'Instagram', connected: false }]));
+  });
 }
 
 // Combined live status for the dashboard's connection-health banner. Kept
@@ -1014,14 +1041,14 @@ async function getBufferChannelStatuses() {
 // (every 60s while the dashboard is open) never spams the log — only the
 // once-a-day background check writes to alerts.log.
 app.get('/api/connections/status', async (req, res) => {
-  const [yt, buffer] = await Promise.all([
+  const [yt, instagram] = await Promise.all([
     getYoutubeStatuses(),
-    getBufferChannelStatuses().catch(e => {
-      console.error('[connections] Buffer status check failed:', e.message);
+    getInstagramStatuses().catch(e => {
+      console.error('[connections] Instagram status check failed:', e.message);
       return [];
     }),
   ]);
-  res.json({ youtube: yt.accounts, buffer });
+  res.json({ youtube: yt.accounts, instagram, buffer: instagram });
 });
 
 // Live pipeline-error status for the dashboard's processing-error banner. Kept
@@ -1052,15 +1079,15 @@ function dedupeTags(tags) {
   });
 }
 
-function buildBufferCaption(title, entry = {}) {
+function buildInstagramCaption(title, entry = {}) {
   const clean = title.split(' ').filter(w => !w.startsWith('#')).join(' ');
   const tags = dedupeTags([...pickHashtags(entry), '#Reels', '#Instagram', '#FYP', '#Viral']);
   return `${clean}\n\nFollow @clipperz29_ for daily clips\n\n${tags.join(' ')}`;
 }
 
-function doBufferPost(filePath, filename, caption, platform = 'instagram') {
+function doInstagramPost(filePath, filename, caption) {
   return new Promise((resolve, reject) => {
-    const proc = spawn(VENV_PYTHON, [BUFFER_POSTER, filePath, caption, '--platform', platform]);
+    const proc = spawn(VENV_PYTHON, [INSTAGRAM_POSTER, filePath, caption]);
     let out = '', err = '';
     proc.stdout.on('data', d => { const t = d.toString(); out += t; process.stdout.write(t); });
     proc.stderr.on('data', d => { err += d.toString(); process.stderr.write(d); });
@@ -1128,12 +1155,10 @@ function maybeRunPerformanceCollector() {
 }
 
 // ── Daily connection-health check ───────────────────────────────────────────
-// Checks YouTube + Buffer (Instagram/TikTok) connection status once per
-// calendar day and logs any disconnected account to alerts.log — so an
-// expired OAuth token (e.g. the Clipperz29 invalid_grant case) shows up on
-// disk within a day instead of only being discovered when a scheduled clip
-// gets stuck failing. Gated via connection-check-state.json the same way
-// maybeRunPerformanceCollector gates on performance-state.json.
+// Checks YouTube + Instagram connection status once per calendar day and logs
+// any disconnected account to alerts.log — so an expired OAuth token
+// (invalid_grant) shows up on disk within a day instead of only being
+// discovered when a scheduled clip gets stuck failing.
 
 function appendAlert(message) {
   fs.appendFileSync(ALERTS_LOG_FILE, `${new Date().toISOString()} [ALERT] ${message}\n`);
@@ -1149,14 +1174,14 @@ async function runConnectionCheck() {
   }
 
   try {
-    const buffer = await getBufferChannelStatuses();
-    for (const c of buffer) {
+    const instagram = await getInstagramStatuses();
+    for (const c of instagram) {
       if (!c.connected) {
-        appendAlert(`Buffer ${c.platform} channel "${c.name}" is disconnected`);
+        appendAlert(`Instagram account "${c.name}" is disconnected${c.error ? ` (${c.error})` : ''}`);
       }
     }
   } catch (e) {
-    appendAlert(`Buffer connection check failed: ${e.message}`);
+    appendAlert(`Instagram connection check failed: ${e.message}`);
   }
 }
 
@@ -1229,13 +1254,11 @@ function maybeRunPipelineErrorCheck() {
 }
 
 // ── Disk cleanup ─────────────────────────────────────────────────────────────
-// Once a clip is fully posted to all configured platforms and 24 h have passed
-// since the later completion, delete the clip file from disk (metadata in
-// schedule.json is preserved). Podcast clips require both YouTube (status===
-// 'done') and Instagram (bufferStatus==='done'). Football and streamers clips
-// only require YouTube, since those channels don't post to Instagram.
-// After all clips from a source video are deleted, the source .mp4,
-// .transcript.json, and .clips.json in downloads/ are removed too.
+// Once a clip is fully posted to all enabled platforms, delete the clip file
+// from disk (metadata in schedule.json is preserved). Podcast clips require
+// both YouTube (status==='done') and Instagram (bufferStatus==='done') when
+// Instagram is configured. Football and streamers clips only require YouTube.
+// Source downloads are deleted by the pipeline immediately after clipping.
 //
 // Completion timestamps (ytDoneAt / bufferDoneAt) are written by the scheduler
 // at the moment each platform marks done. Older entries that predate these
@@ -1252,10 +1275,10 @@ function safeNameSlug(text, maxLen = 40) {
 function isClipFullyPosted(entry) {
   if (entry.status !== 'done') return false;
   const channel = normalizeChannel(entry.channel);
-  if (channel === 'podcast') {
+  if (channel === 'podcast' && instagramConfigured()) {
     return entry.bufferStatus === 'done';
   }
-  // football / streamers: YouTube only
+  // football / streamers, or Instagram not configured: YouTube only
   return true;
 }
 
@@ -1285,8 +1308,12 @@ async function runDiskCleanup() {
 
   for (const [filename, entry] of Object.entries(schedule)) {
     if (entry.fileDeleted) continue;
-    if (!isClipFullyPosted(entry)) continue;
-    if (now < cleanupReadyAt(entry)) continue;
+    if (!shouldDeleteClip(entry, {
+      deleteAfterUpload: DELETE_CLIPS_AFTER_UPLOAD,
+      holdMs: CLEANUP_HOLD_MS,
+      now,
+      instagramEnabled: instagramConfigured(),
+    })) continue;
 
     const filePath = resolveClipPath(filename);
     if (!fs.existsSync(filePath)) {
@@ -1323,11 +1350,10 @@ async function runDiskCleanup() {
 
   for (const [batchId, entries] of Object.entries(byBatch)) {
     const allClipsDeleted = entries.every(e => e.fileDeleted);
-    const batchAgeMs = Date.now() - Math.min(
-      ...entries.map(e => Date.parse(e.scheduledAt || e.addedAt || Date.now()))
-    );
-    const batchOlderThan14Days = batchAgeMs > 14 * 24 * 60 * 60 * 1000;
-    if (!allClipsDeleted && !batchOlderThan14Days) continue;
+    const allClipsRendered = entries.every(e => e.status);
+    // Source videos are deleted immediately after clipping. Sweep leftovers
+    // once every clip from the batch exists in the schedule.
+    if (!allClipsDeleted && !allClipsRendered) continue;
 
     // Find the matching source file in downloads/ by slug-matching the stem
     let sourceBase = null;
@@ -1396,17 +1422,19 @@ async function runScheduler() {
   }
 
   const anyConnected = getYoutubeAccounts().some(a => fs.existsSync(tokensFileFor(a.id)));
-  if (!anyConnected) return; // no connected YouTube account yet
 
   for (const [filename, entry] of Object.entries(schedule)) {
+    if (!anyConnected) break;
     if (entry.status !== 'pending') continue;
     if (schedulingInProgress.has(filename)) continue;
     if (new Date(entry.scheduledAt) > now) continue;
+    if (entry.retryAt && new Date(entry.retryAt) > now) continue;
 
     // Route to the account for this clip's channel (podcast/football/streamers).
     // Entries created before multi-account support won't have a channel —
     // normalizeChannel() defaults those to "podcast".
     const accountId = entry.accountId || accountIdForChannel(normalizeChannel(entry.channel));
+    if (pausedAccounts.has(accountId)) continue;
     if (!fs.existsSync(tokensFileFor(accountId))) continue; // chosen account got disconnected — skip until reconnected
 
     // Enforce daily cap even for overdue clips (e.g. after a token reconnect).
@@ -1447,135 +1475,148 @@ async function runScheduler() {
       accountId,
     }).then(async () => {
       const job = uploadJobs.get(jobId);
-      const finalStatus = job?.status === 'complete' ? 'done' : 'failed';
       const s = loadSchedule();
-      if (s[filename]) {
-        s[filename].status = finalStatus;
-        if (job?.videoId) s[filename].videoId = job.videoId;
-        if (job?.error)   s[filename].error   = job.error;
-        if (finalStatus === 'done') s[filename].ytDoneAt = new Date().toISOString();
-        saveSchedule(s);
-      }
-      console.log(`[scheduler] ${filename}: ${finalStatus}`);
-      scheduleSyncToGitHub(`${filename} ${finalStatus}`);
+      if (!s[filename]) return;
 
-      // When a clip succeeds, check if the whole batch is done and cross-link
-      if (finalStatus === 'done' && entry.batchId) {
-        await checkAndCrossLink(entry.batchId);
+      if (job?.status === 'complete') {
+        s[filename].status = 'done';
+        if (job.videoId) s[filename].videoId = job.videoId;
+        s[filename].ytDoneAt = new Date().toISOString();
+        delete s[filename].error;
+        delete s[filename].retryAt;
+        saveSchedule(s);
+        console.log(`[scheduler] ${filename}: done`);
+        scheduleSyncToGitHub(`${filename} done`);
+        if (entry.batchId) await checkAndCrossLink(entry.batchId);
+        return;
       }
+
+      const msg = job?.error || 'Upload failed';
+      const kind = job?.errorKind || classifyUploadError(msg);
+      if (kind === 'quota') {
+        const deferred = deferChannelUntilTomorrow(s, entry.channel, now);
+        saveSchedule(s);
+        appendAlert(`YouTube daily upload quota reached for ${normalizeChannel(entry.channel)} — deferred ${deferred} clip(s) to tomorrow`);
+        console.warn(`[scheduler] Quota exceeded — deferred remaining ${normalizeChannel(entry.channel)} clips`);
+        return;
+      }
+      if (kind === 'auth') {
+        pausedAccounts.add(accountId);
+        s[filename].status = 'pending';
+        s[filename].error = msg;
+        saveSchedule(s);
+        appendAlert(`YouTube account ${accountId} needs reconnect (invalid_grant / expired OAuth). Uploads for this channel are paused.`);
+        console.error(`[scheduler] Auth failure for ${accountId} — paused channel uploads`);
+        return;
+      }
+      if (kind === 'transient') {
+        applyTransientRetry(s[filename], msg, new Date());
+        saveSchedule(s);
+        console.warn(`[scheduler] Transient error for ${filename} — will retry: ${msg}`);
+        scheduleSyncToGitHub(`${filename} retry`);
+        return;
+      }
+
+      s[filename].status = 'failed';
+      s[filename].error = msg;
+      saveSchedule(s);
+      console.log(`[scheduler] ${filename}: failed`);
+      scheduleSyncToGitHub(`${filename} failed`);
     }).finally(() => {
       schedulingInProgress.delete(filename);
       schedulingStartedAt.delete(filename);
-      lastYtDoneAt = Date.now();
     });
   }
 
-  // ── Buffer auto-post: Instagram ────────────────────────────────────────────
-  // Normal path: entry.status === 'pending' (same trigger as YouTube upload).
-  // bufferRetry path: entry.bufferRetry === true (any status), for clips whose
-  //   Instagram post hit a transient error. bufferRetryAt gates when the retry
-  //   fires. YouTube loop skips status==='done' entries, so no re-upload risk.
-  const bufferToken = readBufferToken();
-  if (bufferToken) {
-    // Purge stuck YT-upload entries older than 30 min so they never permanently
-    // block Instagram posting.
+  // ── Instagram Reels (direct Graph API) ────────────────────────────────────
+  // Independent of YouTube: a clip can post to Instagram even if the YouTube
+  // upload is pending, uploading, done, or failed.
+  if (instagramConfigured()) {
     const STALE_YT_MS = 30 * 60 * 1000;
     for (const [f, startedAt] of schedulingStartedAt) {
       if (Date.now() - startedAt > STALE_YT_MS) {
-        console.warn(`[buffer] Stale YT upload entry for "${f}" (${Math.round((Date.now() - startedAt) / 60000)} min) — ignoring`);
+        console.warn(`[scheduler] Stale YT upload entry for "${f}" (${Math.round((Date.now() - startedAt) / 60000)} min) — resetting`);
         schedulingInProgress.delete(f);
         schedulingStartedAt.delete(f);
+        const s = loadSchedule();
+        if (s[f] && s[f].status === 'uploading') {
+          s[f].status = 'pending';
+          saveSchedule(s);
+        }
       }
     }
 
-    const YT_COOLDOWN_MS = 2 * 60 * 1000;
-    const ytInFlight = schedulingInProgress.size > 0;
-    const inCooldown = lastYtDoneAt > 0 && Date.now() - lastYtDoneAt < YT_COOLDOWN_MS;
-    if (ytInFlight || inCooldown) {
-      const reason = ytInFlight
-        ? `${schedulingInProgress.size} YT upload(s) in flight`
-        : `YT cooldown (${Math.round((YT_COOLDOWN_MS - (Date.now() - lastYtDoneAt)) / 1000)}s remaining)`;
-      console.log(`[buffer:instagram] Skipping tick — ${reason}`);
-    } else {
-      for (const [filename, entry] of Object.entries(schedule)) {
-        const isNormalPending = entry.status === 'pending';
-        const isBufferRetry   = entry.bufferRetry === true;
-        if (!isNormalPending && !isBufferRetry) continue;
-        if (new Date(entry.scheduledAt) > now) continue;
-        if (entry.bufferRetryAt && new Date(entry.bufferRetryAt) > now) continue;
+    const igSchedule = loadSchedule();
+    for (const [filename, entry] of Object.entries(igSchedule)) {
+      if (normalizeChannel(entry.channel) !== 'podcast' && process.env.INSTAGRAM_ALL_CHANNELS !== '1') continue;
+      if (!instagramReady(entry, now)) continue;
+      if (bufferInProgress.has(filename)) continue;
 
-        const filePath = resolveClipPath(filename);
-        const title    = entry.title || path.basename(filename, path.extname(filename)).replace(/_/g, ' ');
+      const filePath = resolveClipPath(filename);
+      const title    = entry.title || path.basename(filename, path.extname(filename)).replace(/_/g, ' ');
+      const bufCh = normalizeChannel(entry.channel);
 
-        const bufCh = normalizeChannel(entry.channel);
-        if (!['uploading', 'done', 'failed'].includes(entry.bufferStatus) && !bufferInProgress.has(filename)) {
-          if (!fs.existsSync(filePath)) {
-            const s = loadSchedule();
-            if (s[filename]) {
-              s[filename].bufferStatus = 'failed';
-              s[filename].bufferError  = 'File not found';
-              saveSchedule(s);
-            }
-          } else if ((bufPostedToday[bufCh] || 0) >= DAILY_CAP_IG) {
-            // Daily cap reached for this channel — overdue clips wait until tomorrow.
-          } else {
-            bufferInProgress.add(filename);
-            bufPostedToday[bufCh] = (bufPostedToday[bufCh] || 0) + 1;
-            const caption = buildBufferCaption(title, entry);
-
-            const s0 = loadSchedule();
-            if (s0[filename]) {
-              s0[filename].bufferStatus = 'uploading';
-              s0[filename].bufferStartedAt = now.toISOString();
-              saveSchedule(s0);
-            }
-            console.log(`[buffer:instagram] Posting: ${filename}`);
-
-            doBufferPost(filePath, filename, caption, 'instagram')
-              .then((result) => {
-                const s = loadSchedule();
-                if (s[filename]) {
-                  s[filename].bufferStatus = 'done';
-                  s[filename].bufferDoneAt = new Date().toISOString();
-                  if (result?.updateId) s[filename].bufferPostId = result.updateId;
-                  delete s[filename].bufferRetry;
-                  delete s[filename].bufferRetryCount;
-                  delete s[filename].bufferRetryAt;
-                  saveSchedule(s);
-                }
-                console.log(`[buffer:instagram] Done: ${filename}`);
-                scheduleSyncToGitHub(`buffer done ${filename}`);
-              })
-              .catch(err => {
-                const msg = err.message || '';
-                const isTransient = /could not be read|unable to connect|connection pool/i.test(msg)
-                  || /\b530\b/.test(msg)
-                  || /read.?timeout/i.test(msg);
-                const s = loadSchedule();
-                if (s[filename]) {
-                  const retryCount = s[filename].bufferRetryCount || 0;
-                  if (isTransient && retryCount < 2) {
-                    s[filename].bufferRetry      = true;
-                    s[filename].bufferRetryCount = retryCount + 1;
-                    s[filename].bufferRetryAt    = new Date(Date.now() + 15 * 60 * 1000).toISOString();
-                    s[filename].bufferStatus     = null;
-                    s[filename].bufferError      = msg.slice(0, 200);
-                    console.log(`[buffer:instagram] Transient error for "${filename}" — retry ${retryCount + 1}/2 in 15 min: ${msg}`);
-                  } else {
-                    s[filename].bufferStatus = 'failed';
-                    s[filename].bufferError  = retryCount >= 2
-                      ? `gave up after 2 retries: ${msg}`.slice(0, 300)
-                      : msg.slice(0, 200);
-                    console.error(`[buffer:instagram] Failed "${filename}": ${s[filename].bufferError}`);
-                  }
-                  saveSchedule(s);
-                }
-                scheduleSyncToGitHub(`buffer failed ${filename}`);
-              })
-              .finally(() => bufferInProgress.delete(filename));
-          }
+      if (!fs.existsSync(filePath)) {
+        const s = loadSchedule();
+        if (s[filename]) {
+          s[filename].bufferStatus = 'failed';
+          s[filename].bufferError  = 'File not found';
+          saveSchedule(s);
         }
+        continue;
       }
+      if ((bufPostedToday[bufCh] || 0) >= DAILY_CAP_IG) continue;
+
+      bufferInProgress.add(filename);
+      bufPostedToday[bufCh] = (bufPostedToday[bufCh] || 0) + 1;
+      const caption = buildInstagramCaption(title, entry);
+
+      const s0 = loadSchedule();
+      if (s0[filename]) {
+        s0[filename].bufferStatus = 'uploading';
+        s0[filename].bufferStartedAt = now.toISOString();
+        saveSchedule(s0);
+      }
+      console.log(`[instagram] Posting: ${filename}`);
+
+      doInstagramPost(filePath, filename, caption)
+        .then((result) => {
+          const s = loadSchedule();
+          if (s[filename]) {
+            s[filename].bufferStatus = 'done';
+            s[filename].bufferDoneAt = new Date().toISOString();
+            if (result?.updateId) s[filename].bufferPostId = result.updateId;
+            delete s[filename].bufferRetry;
+            delete s[filename].bufferRetryCount;
+            delete s[filename].bufferRetryAt;
+            saveSchedule(s);
+          }
+          console.log(`[instagram] Done: ${filename}`);
+          scheduleSyncToGitHub(`instagram done ${filename}`);
+        })
+        .catch(err => {
+          const msg = err.message || '';
+          const kind = classifyUploadError(msg);
+          const s = loadSchedule();
+          if (s[filename]) {
+            const retryCount = s[filename].bufferRetryCount || 0;
+            if (kind === 'transient' && retryCount < 5) {
+              s[filename].bufferRetry      = true;
+              s[filename].bufferRetryCount = retryCount + 1;
+              s[filename].bufferRetryAt    = new Date(Date.now() + Math.min(30 * 60 * 1000, 30000 * (2 ** retryCount))).toISOString();
+              s[filename].bufferStatus     = 'pending';
+              s[filename].bufferError      = msg.slice(0, 200);
+              console.log(`[instagram] Transient error for "${filename}" — retry ${retryCount + 1}/5: ${msg}`);
+            } else {
+              s[filename].bufferStatus = 'failed';
+              s[filename].bufferError  = msg.slice(0, 300);
+              console.error(`[instagram] Failed "${filename}": ${s[filename].bufferError}`);
+            }
+            saveSchedule(s);
+          }
+          scheduleSyncToGitHub(`instagram failed ${filename}`);
+        })
+        .finally(() => bufferInProgress.delete(filename));
     }
   }
 
@@ -1594,7 +1635,11 @@ setTimeout(processQueue, 3000);
 
 // ── Start ─────────────────────────────────────────────────────────────────────
 
-app.listen(PORT, () => {
+fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(CLIPS_BASE_DIR, { recursive: true });
+fs.mkdirSync(DOWNLOADS_DIR, { recursive: true });
+
+app.listen(PORT, '0.0.0.0', () => {
   const local = `http://localhost:${PORT}`;
   const pub   = PUBLIC_URL !== local ? `\n  Public URL  → ${PUBLIC_URL}` : '';
   console.log(`\n  ContentOS Dashboard → ${local}${pub}\n`);

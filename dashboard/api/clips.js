@@ -1,18 +1,15 @@
 // Vercel serverless function — reads clips-data.json from GitHub.
 // ContentOS pushes this file automatically after each run and each upload.
-// No tunnel or local server connection required.
-const RAW_URL =
-  'https://raw.githubusercontent.com/RV2929/ContentOS/main/dashboard/public/clips-data.json';
+// When GITHUB_TOKEN is set, requests are authenticated so a private repo works.
+const { fetchRepoFile } = require('./githubFetch');
+
+const FILE_PATH = 'dashboard/public/clips-data.json';
 
 module.exports = async function handler(req, res) {
   try {
-    const resp = await fetch(RAW_URL, {
-      headers: { 'User-Agent': 'contentos-dashboard', 'Cache-Control': 'no-cache' },
-      signal: AbortSignal.timeout(8000),
-    });
+    const resp = await fetchRepoFile(FILE_PATH);
 
     if (resp.status === 404) {
-      // File not yet pushed — no clips processed yet
       return res.json([]);
     }
 

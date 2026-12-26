@@ -219,8 +219,8 @@ Format:
 def save_clips_json(clips: list[dict], transcript_path: str, suffix: str = ".clips.json") -> str:
     """Save the clip list as a JSON file next to the transcript."""
     out_path = transcript_path.replace(".transcript.json", suffix)
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(clips, f, indent=2, ensure_ascii=False)
+    from json_io import atomic_write_json
+    atomic_write_json(out_path, clips)
     return out_path
 
 

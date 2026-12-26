@@ -1,32 +1,42 @@
 """
-Step 2 — Transcribe a video file using WhisperX.
+Step 2 — Transcribe a video file.
+Prefers WhisperX when installed; otherwise uses faster-whisper on CPU.
 Produces a JSON file with word-level timestamps next to the video file.
 """
 
-import sys
-import os
+from __future__ import annotations
+
 import json
-import whisperx
+import os
+import sys
+
+from json_io import atomic_write_json
+from paths import ffmpeg_bin
+
+_ffmpeg = ffmpeg_bin()
+_ffmpeg_dir = os.path.dirname(_ffmpeg) if os.path.isfile(_ffmpeg) else ""
+if _ffmpeg_dir:
+    os.environ["PATH"] = _ffmpeg_dir + os.pathsep + os.environ.get("PATH", "")
 
 
-# Add bundled ffmpeg to PATH so whisperx.load_audio() can find it
-_FFMPEG_DIR = os.path.join(os.path.dirname(__file__), "venv", "bin")
-os.environ["PATH"] = _FFMPEG_DIR + os.pathsep + os.environ.get("PATH", "")
+def _backend() -> str:
+    forced = os.environ.get("TRANSCRIBER", "").strip().lower()
+    if forced in ("whisperx", "faster-whisper", "faster_whisper"):
+        return "whisperx" if forced == "whisperx" else "faster-whisper"
+    try:
+        import whisperx  # noqa: F401
+
+        return "whisperx"
+    except ImportError:
+        return "faster-whisper"
 
 
-def transcribe(video_path: str, model_size: str = "base") -> str:
-    """
-    Transcribe the audio from video_path.
-    Returns the path to the saved JSON transcript.
-    """
-    if not os.path.exists(video_path):
-        raise FileNotFoundError(f"Video not found: {video_path}")
+def _transcribe_whisperx(video_path: str, model_size: str) -> dict:
+    import whisperx
 
-    # ctranslate2 (WhisperX backend) only supports CUDA or CPU — not Apple MPS
     device = "cpu"
-    print(f"Using device: {device}  |  model: {model_size}")
-
-    compute_type = "float32"
+    compute_type = os.environ.get("WHISPER_COMPUTE_TYPE", "float32")
+    print(f"Using WhisperX  |  device: {device}  |  model: {model_size}  |  compute: {compute_type}")
 
     print("Loading Whisper model...")
     model = whisperx.load_model(model_size, device=device, compute_type=compute_type)
@@ -43,11 +53,58 @@ def transcribe(video_path: str, model_size: str = "base") -> str:
         result["segments"], align_model, metadata, audio, device,
         return_char_alignments=False,
     )
+    return result
 
-    # Save transcript as JSON alongside the video
+
+def _transcribe_faster_whisper(video_path: str, model_size: str) -> dict:
+    from faster_whisper import WhisperModel
+
+    compute_type = os.environ.get("WHISPER_COMPUTE_TYPE", "int8")
+    print(f"Using faster-whisper  |  device: cpu  |  model: {model_size}  |  compute: {compute_type}")
+    model = WhisperModel(model_size, device="cpu", compute_type=compute_type)
+    segments, info = model.transcribe(video_path, word_timestamps=True, vad_filter=True)
+
+    out_segments = []
+    for seg in segments:
+        words = []
+        for word in seg.words or []:
+            token = (word.word or "").strip()
+            if not token:
+                continue
+            words.append({
+                "word": token,
+                "start": float(word.start),
+                "end": float(word.end),
+            })
+        out_segments.append({
+            "start": float(seg.start),
+            "end": float(seg.end),
+            "text": (seg.text or "").strip(),
+            "words": words,
+        })
+
+    return {
+        "language": getattr(info, "language", "en"),
+        "segments": out_segments,
+    }
+
+
+def transcribe(video_path: str, model_size: str = "base") -> str:
+    """
+    Transcribe the audio from video_path.
+    Returns the path to the saved JSON transcript.
+    """
+    if not os.path.exists(video_path):
+        raise FileNotFoundError(f"Video not found: {video_path}")
+
+    backend = _backend()
+    if backend == "whisperx":
+        result = _transcribe_whisperx(video_path, model_size)
+    else:
+        result = _transcribe_faster_whisper(video_path, model_size)
+
     transcript_path = os.path.splitext(video_path)[0] + ".transcript.json"
-    with open(transcript_path, "w", encoding="utf-8") as f:
-        json.dump(result, f, indent=2, ensure_ascii=False)
+    atomic_write_json(transcript_path, result)
 
     word_count = sum(len(seg.get("words", [])) for seg in result["segments"])
     print(f"\n✓ Transcribed {word_count} words → {transcript_path}")

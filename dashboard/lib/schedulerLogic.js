@@ -1,0 +1,162 @@
+'use strict';
+
+const MAX_UPLOAD_RETRIES = 5;
+const BASE_BACKOFF_MS = 30 * 1000;
+const MAX_BACKOFF_MS = 30 * 60 * 1000;
+
+const CHANNEL_ACCOUNT_MAP = {
+  podcast: 'yo-1782235160731',
+  football: 'yo-1783518807860',
+  streamers: 'yo-1783880594361',
+};
+
+function normalizeChannel(channel) {
+  if (channel === 'football') return 'football';
+  if (channel === 'streamers') return 'streamers';
+  return 'podcast';
+}
+
+function accountIdForChannel(channel) {
+  return CHANNEL_ACCOUNT_MAP[normalizeChannel(channel)] || CHANNEL_ACCOUNT_MAP.podcast;
+}
+
+function errorText(err) {
+  if (!err) return '';
+  if (typeof err === 'string') return err;
+  const nested = err.errors && err.errors[0] && err.errors[0].message;
+  return [err.code, err.errno, nested, err.message, String(err)].filter(Boolean).join(' ');
+}
+
+function classifyUploadError(err) {
+  const blob = errorText(err);
+  if (/invalid_grant/i.test(blob)) return 'auth';
+  if (/exceeded the number of videos they may upload/i.test(blob)) return 'quota';
+  if (
+    /EPIPE|ECONNRESET|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED|socket hang up|network|timed? ?out|EHOSTUNREACH|ENETUNREACH|\b502\b|\b503\b|\b429\b/i.test(
+      blob,
+    )
+  ) {
+    return 'transient';
+  }
+  return 'fatal';
+}
+
+function nextBackoffMs(retryCount) {
+  const n = Math.max(0, Number(retryCount) || 0);
+  return Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** n);
+}
+
+function recoverStuckSchedule(schedule) {
+  let changed = false;
+  if (!schedule || typeof schedule !== 'object' || Array.isArray(schedule)) {
+    return { schedule: schedule || {}, changed: false };
+  }
+  for (const entry of Object.values(schedule)) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.status === 'uploading') {
+      entry.status = 'pending';
+      entry.recoveredFromStuck = true;
+      delete entry.uploadStartedAt;
+      changed = true;
+    }
+    if (entry.bufferStatus === 'uploading') {
+      entry.bufferStatus = 'pending';
+      delete entry.bufferStartedAt;
+      changed = true;
+    }
+  }
+  return { schedule, changed };
+}
+
+function tomorrowStartIso(now = new Date()) {
+  const next = new Date(now.getTime());
+  next.setUTCDate(next.getUTCDate() + 1);
+  next.setUTCHours(0, 5, 0, 0);
+  return next.toISOString();
+}
+
+function deferChannelUntilTomorrow(schedule, channel, now = new Date()) {
+  const target = normalizeChannel(channel);
+  const when = tomorrowStartIso(now);
+  let deferred = 0;
+  for (const entry of Object.values(schedule || {})) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (normalizeChannel(entry.channel) !== target) continue;
+    if (entry.status === 'pending' || entry.status === 'uploading') {
+      entry.status = 'pending';
+      entry.scheduledAt = when;
+      entry.quotaDeferred = true;
+      deferred += 1;
+    }
+  }
+  return deferred;
+}
+
+function applyTransientRetry(entry, message, now = new Date()) {
+  const retryCount = entry.retryCount || 0;
+  if (retryCount >= MAX_UPLOAD_RETRIES) {
+    entry.status = 'failed';
+    entry.error = `gave up after ${MAX_UPLOAD_RETRIES} retries: ${message}`.slice(0, 300);
+    delete entry.retryAt;
+    return 'failed';
+  }
+  entry.status = 'pending';
+  entry.retryCount = retryCount + 1;
+  entry.retryAt = new Date(now.getTime() + nextBackoffMs(retryCount)).toISOString();
+  entry.error = String(message || '').slice(0, 200);
+  return 'retry';
+}
+
+function isClipFullyPosted(entry, { instagramEnabled = true } = {}) {
+  if (!entry || entry.status !== 'done') return false;
+  const channel = normalizeChannel(entry.channel);
+  if (channel === 'podcast' && instagramEnabled) {
+    return entry.bufferStatus === 'done';
+  }
+  return true;
+}
+
+function shouldDeleteClip(entry, { deleteAfterUpload = true, holdMs = 0, now = new Date(), instagramEnabled = true } = {}) {
+  if (!deleteAfterUpload) return false;
+  if (!isClipFullyPosted(entry, { instagramEnabled })) return false;
+  if (entry.fileDeleted) return false;
+  if (!holdMs) return true;
+  const stamps = [entry.ytDoneAt, entry.bufferDoneAt, entry.scheduledAt]
+    .map((v) => (v ? Date.parse(v) : NaN))
+    .filter((n) => !Number.isNaN(n));
+  const latest = stamps.length ? Math.max(...stamps) : 0;
+  return now.getTime() >= latest + holdMs;
+}
+
+function instagramReady(entry, now = new Date()) {
+  if (!entry) return false;
+  if (entry.scheduledAt && new Date(entry.scheduledAt) > now) return false;
+  if (entry.bufferRetryAt && new Date(entry.bufferRetryAt) > now) return false;
+  if (entry.bufferStatus === 'done' || entry.bufferStatus === 'uploading') return false;
+  if (entry.bufferRetry === true) return true;
+  // Independent of YouTube: pending / uploading / done / failed YT states can all post.
+  const igStatus = entry.bufferStatus;
+  return !igStatus || igStatus === 'pending';
+}
+
+function resolveRetryAccountId(entry) {
+  if (!entry) return accountIdForChannel('podcast');
+  return entry.accountId || accountIdForChannel(entry.channel);
+}
+
+module.exports = {
+  MAX_UPLOAD_RETRIES,
+  CHANNEL_ACCOUNT_MAP,
+  normalizeChannel,
+  accountIdForChannel,
+  classifyUploadError,
+  nextBackoffMs,
+  recoverStuckSchedule,
+  deferChannelUntilTomorrow,
+  applyTransientRetry,
+  isClipFullyPosted,
+  shouldDeleteClip,
+  instagramReady,
+  resolveRetryAccountId,
+  tomorrowStartIso,
+};

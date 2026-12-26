@@ -1,18 +1,15 @@
 // Vercel serverless function — reads performance.jsonl from GitHub and returns
-// only the most recent row per (filename, platform) combination. The file has
-// one row per clip per day it was collected, so this dedupes down to current stats.
-const RAW_URL =
-  'https://raw.githubusercontent.com/RV2929/ContentOS/main/dashboard/performance.jsonl';
+// only the most recent row per (filename, platform) combination.
+// When GITHUB_TOKEN is set, requests are authenticated so a private repo works.
+const { fetchRepoFile } = require('./githubFetch');
+
+const FILE_PATH = 'dashboard/performance.jsonl';
 
 module.exports = async function handler(req, res) {
   try {
-    const resp = await fetch(RAW_URL, {
-      headers: { 'User-Agent': 'contentos-dashboard', 'Cache-Control': 'no-cache' },
-      signal: AbortSignal.timeout(8000),
-    });
+    const resp = await fetchRepoFile(FILE_PATH);
 
     if (resp.status === 404) {
-      // File not yet pushed — no performance data collected yet
       return res.json([]);
     }
 
