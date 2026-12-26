@@ -40,6 +40,5 @@ RUN chmod +x /app/run.sh /app/start.sh /app/retry_failed_youtube.sh /app/retry_f
         /app/dashboard/public/thumbnails
 
 EXPOSE 3000
-VOLUME ["/data"]
 
 CMD ["/app/start.sh"]
