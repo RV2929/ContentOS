@@ -3,21 +3,43 @@
 const MAX_UPLOAD_RETRIES = 5;
 const BASE_BACKOFF_MS = 30 * 1000;
 const MAX_BACKOFF_MS = 30 * 60 * 1000;
+const LEGACY_FALLBACK_ACCOUNT_ID = 'yt-1';
 
 const CHANNEL_ACCOUNT_MAP = {
   podcast: 'yo-1782235160731',
+  minddecoded: 'yo-1783518807860',
   football: 'yo-1783518807860',
+  founders: 'yo-1783880594361',
   streamers: 'yo-1783880594361',
 };
 
+const DEFAULT_YOUTUBE_ACCOUNTS = [
+  { id: 'yo-1782235160731', platform: 'youtube', name: 'Clipperz29' },
+  { id: 'yo-1783518807860', platform: 'youtube', name: 'MindDecoded29' },
+  { id: 'yo-1783880594361', platform: 'youtube', name: 'Founders29x' },
+];
+
+const CHANNEL_CLIP_FOLDERS = ['podcast', 'minddecoded', 'founders', 'football', 'streamers'];
+
 function normalizeChannel(channel) {
-  if (channel === 'football') return 'football';
-  if (channel === 'streamers') return 'streamers';
+  if (channel === 'minddecoded' || channel === 'football') return 'minddecoded';
+  if (channel === 'founders' || channel === 'streamers') return 'founders';
   return 'podcast';
 }
 
 function accountIdForChannel(channel) {
   return CHANNEL_ACCOUNT_MAP[normalizeChannel(channel)] || CHANNEL_ACCOUNT_MAP.podcast;
+}
+
+function resolveAccountIdForChannel(channel, connectedAccountIds) {
+  const preferred = accountIdForChannel(channel);
+  if (!connectedAccountIds) return preferred;
+  const connected = connectedAccountIds instanceof Set
+    ? connectedAccountIds
+    : new Set(connectedAccountIds);
+  if (connected.has(preferred)) return preferred;
+  if (connected.has(LEGACY_FALLBACK_ACCOUNT_ID)) return LEGACY_FALLBACK_ACCOUNT_ID;
+  return preferred;
 }
 
 function errorText(err) {
@@ -147,8 +169,12 @@ function resolveRetryAccountId(entry) {
 module.exports = {
   MAX_UPLOAD_RETRIES,
   CHANNEL_ACCOUNT_MAP,
+  CHANNEL_CLIP_FOLDERS,
+  DEFAULT_YOUTUBE_ACCOUNTS,
+  LEGACY_FALLBACK_ACCOUNT_ID,
   normalizeChannel,
   accountIdForChannel,
+  resolveAccountIdForChannel,
   classifyUploadError,
   nextBackoffMs,
   recoverStuckSchedule,

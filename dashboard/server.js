@@ -17,13 +17,16 @@ const {
 } = require('./lib/paths');
 const {
   normalizeChannel,
-  accountIdForChannel,
+  resolveAccountIdForChannel,
   classifyUploadError,
   recoverStuckSchedule,
   deferChannelUntilTomorrow,
   applyTransientRetry,
   shouldDeleteClip,
   instagramReady,
+  CHANNEL_CLIP_FOLDERS,
+  DEFAULT_YOUTUBE_ACCOUNTS,
+  LEGACY_FALLBACK_ACCOUNT_ID,
 } = require('./lib/schedulerLogic');
 
 function loadDotEnv() {
@@ -46,7 +49,8 @@ const PORT = process.env.PORT || 3000;
 // PUBLIC_URL / VIDEO_BASE_URL is the permanent HTTPS origin (Railway domain).
 // Falls back to localhost for local-only use.
 const PUBLIC_URL = publicBaseUrl(PORT);
-// Clips are split by channel to keep storage organized: clips/podcast/, clips/football/, clips/streamers/.
+// Clips are split by channel: clips/podcast/, clips/minddecoded/, clips/founders/.
+// Legacy clips/football/ and clips/streamers/ folders are still scanned.
 const CLIPS_BASE_DIR = clipsBaseDir();
 const DATA_DIR = dataDir();
 function clipsDirFor(channel) {
@@ -67,24 +71,28 @@ function resolveClipPath(filename) {
     const preferred = path.join(clipsDirFor(taggedChannel), filename);
     if (fs.existsSync(preferred)) return preferred;
   }
-  for (const dir of [clipsDirFor('podcast'), clipsDirFor('football'), clipsDirFor('streamers'), CLIPS_BASE_DIR]) {
+  for (const dir of [...CHANNEL_CLIP_FOLDERS.map(folder => path.join(CLIPS_BASE_DIR, folder)), CLIPS_BASE_DIR]) {
     const p = path.join(dir, filename);
     if (fs.existsSync(p)) return p;
   }
   return path.join(clipsDirFor(taggedChannel || 'podcast'), filename);
 }
 
-// Scans clips/podcast/, clips/football/, clips/streamers/, and (for safety) the legacy flat
-// clips/ dir. Returns Map<filename, { channel, dir }> — folder location is
+// Scans clips/podcast/, clips/minddecoded/, clips/founders/, the legacy
+// football/streamers folders, and (for safety) the legacy flat clips/ dir.
+// Returns Map<filename, { channel, dir }> — folder location is
 // authoritative for channel when known, since schedule.json may not have an
 // entry yet (freshly clipped) or ever (manually-uploaded clips).
 function listAllClipFiles() {
   const found = new Map();
-  for (const channel of ['podcast', 'football', 'streamers']) {
-    const dir = clipsDirFor(channel);
+  for (const folder of CHANNEL_CLIP_FOLDERS) {
+    const dir = path.join(CLIPS_BASE_DIR, folder);
+    const channel = normalizeChannel(folder);
     let files = [];
     try { files = fs.readdirSync(dir).filter(f => /\.(mp4|mov|webm|avi)$/i.test(f)); } catch (_) { /* not created yet */ }
-    for (const f of files) found.set(f, { channel, dir });
+    for (const f of files) {
+      if (!found.has(f)) found.set(f, { channel, dir });
+    }
   }
   let legacy = [];
   try { legacy = fs.readdirSync(CLIPS_BASE_DIR).filter(f => /\.(mp4|mov|webm|avi)$/i.test(f)); } catch (_) { /* clips dir may not exist yet */ }
@@ -128,7 +136,7 @@ const SCOPES = [
 
 const DEFAULT_CONFIG = {
   accounts: [
-    { id: 'yt-1', platform: 'youtube', name: 'Main YouTube' },
+    ...DEFAULT_YOUTUBE_ACCOUNTS,
     { id: 'ig-1', platform: 'instagram', name: 'Main Instagram' }
   ]
 };
@@ -183,7 +191,7 @@ async function syncToGitHub(label) {
         scheduledAt:   pending ? sch.scheduledAt : null,
         scheduleStatus: sch.status || null,
         title:         sch.title   || '',
-        channel:       clipFiles.get(filename)?.channel || sch.channel || s.channel || 'podcast',
+        channel:       normalizeChannel(clipFiles.get(filename)?.channel || sch.channel || s.channel || 'podcast'),
         thumbnailPath: fs.existsSync(thumbFile) ? `/thumbnails/${stem}.jpg` : null,
       };
     });
@@ -393,8 +401,60 @@ function saveSchedule(data) {
   saveJSON(SCHEDULE_FILE, data);
 }
 
+function connectedYoutubeAccountIds() {
+  const ids = new Set();
+  for (const account of getYoutubeAccounts()) {
+    if (fs.existsSync(tokensFileFor(account.id))) ids.add(account.id);
+  }
+  if (fs.existsSync(tokensFileFor(LEGACY_FALLBACK_ACCOUNT_ID))) {
+    ids.add(LEGACY_FALLBACK_ACCOUNT_ID);
+  }
+  return ids;
+}
+
 function ensureConfig() {
-  if (!fs.existsSync(CONFIG_FILE)) saveJSON(CONFIG_FILE, DEFAULT_CONFIG);
+  if (!fs.existsSync(CONFIG_FILE)) {
+    saveJSON(CONFIG_FILE, DEFAULT_CONFIG);
+  } else {
+    const config = loadJSON(CONFIG_FILE, DEFAULT_CONFIG);
+    const accounts = Array.isArray(config.accounts) ? config.accounts : [];
+    let changed = false;
+
+    // Drop the unused legacy default so Accounts lists the 3 rebranded channels.
+    const legacyDefault = accounts.find(a => a.id === LEGACY_FALLBACK_ACCOUNT_ID && a.platform === 'youtube');
+    if (legacyDefault && (!legacyDefault.name || legacyDefault.name === 'Main YouTube')) {
+      config.accounts = accounts.filter(a => a.id !== LEGACY_FALLBACK_ACCOUNT_ID);
+      changed = true;
+    }
+
+    const nextAccounts = Array.isArray(config.accounts) ? config.accounts : [];
+    for (const def of DEFAULT_YOUTUBE_ACCOUNTS) {
+      const existing = nextAccounts.find(a => a.id === def.id);
+      if (!existing) {
+        nextAccounts.push({ ...def });
+        changed = true;
+      } else if (existing.name !== def.name || existing.platform !== 'youtube') {
+        existing.name = def.name;
+        existing.platform = 'youtube';
+        changed = true;
+      }
+    }
+    if (!nextAccounts.some(a => a.platform === 'instagram')) {
+      nextAccounts.push({ id: 'ig-1', platform: 'instagram', name: 'Main Instagram' });
+      changed = true;
+    }
+    config.accounts = nextAccounts;
+    if (changed) saveJSON(CONFIG_FILE, config);
+  }
+
+  // If someone already connected the old yt-1 account, reuse those tokens for Clipperz29.
+  const clipperzId = DEFAULT_YOUTUBE_ACCOUNTS[0].id;
+  const legacyTokens = tokensFileFor(LEGACY_FALLBACK_ACCOUNT_ID);
+  const clipperzTokens = tokensFileFor(clipperzId);
+  if (fs.existsSync(legacyTokens) && !fs.existsSync(clipperzTokens)) {
+    fs.copyFileSync(legacyTokens, clipperzTokens);
+    console.log(`[migrate] yt-tokens-${LEGACY_FALLBACK_ACCOUNT_ID}.json → yt-tokens-${clipperzId}.json (Clipperz29)`);
+  }
 }
 
 function getYoutubeAccounts() {
@@ -485,11 +545,21 @@ function getOAuthClient() {
   );
 }
 
+function tokensForAccount(accountId) {
+  const direct = loadJSON(tokensFileFor(accountId), null);
+  if (direct) return { tokens: direct, tokensFile: tokensFileFor(accountId) };
+  if (accountId === DEFAULT_YOUTUBE_ACCOUNTS[0].id) {
+    const legacyFile = tokensFileFor(LEGACY_FALLBACK_ACCOUNT_ID);
+    const legacy = loadJSON(legacyFile, null);
+    if (legacy) return { tokens: legacy, tokensFile: legacyFile };
+  }
+  return { tokens: null, tokensFile: tokensFileFor(accountId) };
+}
+
 function getAuthedClient(accountId) {
   if (!accountId) throw new Error('accountId required');
   const client = getOAuthClient();
-  const tokensFile = tokensFileFor(accountId);
-  const tokens = loadJSON(tokensFile, null);
+  const { tokens, tokensFile } = tokensForAccount(accountId);
   if (!tokens) throw new Error('That YouTube account is not connected — please authorize it first');
   client.setCredentials(tokens);
   // Persist refreshed tokens automatically
@@ -562,7 +632,7 @@ app.get('/api/clips', (req, res) => {
       scheduledAt: schedPending ? sched.scheduledAt : null,
       scheduleStatus: sched?.status || null,
       bufferStatus: sched?.bufferStatus || null,
-      channel: clipFiles.get(filename)?.channel || sched?.channel || state[filename]?.channel || 'podcast',
+      channel: normalizeChannel(clipFiles.get(filename)?.channel || sched?.channel || state[filename]?.channel || 'podcast'),
       thumbnailUrl,
     };
   }));
@@ -680,7 +750,8 @@ async function getYoutubeStatuses() {
   }
 
   const accounts = await Promise.all(ytAccounts.map(async (a) => {
-    const tokens = loadJSON(tokensFileFor(a.id), null);
+    const tokens = loadJSON(tokensFileFor(a.id), null)
+      || (a.id === DEFAULT_YOUTUBE_ACCOUNTS[0].id ? loadJSON(tokensFileFor(LEGACY_FALLBACK_ACCOUNT_ID), null) : null);
     if (!tokens) return { id: a.id, name: a.name, connected: false };
     try {
       const client = getOAuthClient();
@@ -711,6 +782,8 @@ app.post('/api/youtube/credentials', (req, res) => {
     const f = tokensFileFor(a.id);
     if (fs.existsSync(f)) fs.unlinkSync(f);
   }
+  const legacyOnSave = tokensFileFor(LEGACY_FALLBACK_ACCOUNT_ID);
+  if (fs.existsSync(legacyOnSave)) fs.unlinkSync(legacyOnSave);
   res.json({ ok: true });
 });
 
@@ -721,6 +794,8 @@ app.delete('/api/youtube/credentials', (req, res) => {
     const f = tokensFileFor(a.id);
     if (fs.existsSync(f)) fs.unlinkSync(f);
   }
+  const legacyOnReset = tokensFileFor(LEGACY_FALLBACK_ACCOUNT_ID);
+  if (fs.existsSync(legacyOnReset)) fs.unlinkSync(legacyOnReset);
   res.json({ ok: true });
 });
 
@@ -728,6 +803,10 @@ app.delete('/api/youtube/credentials', (req, res) => {
 app.delete('/api/youtube/disconnect/:accountId', (req, res) => {
   const f = tokensFileFor(req.params.accountId);
   if (fs.existsSync(f)) fs.unlinkSync(f);
+  if (req.params.accountId === DEFAULT_YOUTUBE_ACCOUNTS[0].id) {
+    const legacy = tokensFileFor(LEGACY_FALLBACK_ACCOUNT_ID);
+    if (fs.existsSync(legacy)) fs.unlinkSync(legacy);
+  }
   res.json({ ok: true });
 });
 
@@ -800,7 +879,7 @@ app.post('/api/upload/youtube', (req, res) => {
 
   const filePath = resolveClipPath(filename);
   if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'Clip not found' });
-  if (!loadJSON(tokensFileFor(accountId), null)) return res.status(401).json({ error: 'That YouTube account is not connected' });
+  if (!tokensForAccount(accountId).tokens) return res.status(401).json({ error: 'That YouTube account is not connected' });
 
   const jobId = `yt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   uploadJobs.set(jobId, { status: 'starting', percent: 0, filename });
@@ -941,7 +1020,7 @@ async function checkAndCrossLink(batchId) {
 
 async function crossLinkBatch(batchId, batch) {
   const accountId = batch.find(([, e]) => e.accountId)?.[1]?.accountId
-    || accountIdForChannel(normalizeChannel(batch[0]?.[1]?.channel));
+    || resolveAccountIdForChannel(normalizeChannel(batch[0]?.[1]?.channel), connectedYoutubeAccountIds());
   let client;
   try { client = getAuthedClient(accountId); } catch (e) {
     console.error(`[cross-link] Cannot get auth client: ${e.message}`);
@@ -1257,7 +1336,7 @@ function maybeRunPipelineErrorCheck() {
 // Once a clip is fully posted to all enabled platforms, delete the clip file
 // from disk (metadata in schedule.json is preserved). Podcast clips require
 // both YouTube (status==='done') and Instagram (bufferStatus==='done') when
-// Instagram is configured. Football and streamers clips only require YouTube.
+// Instagram is configured. MindDecoded29 and Founders29x clips only require YouTube.
 // Source downloads are deleted by the pipeline immediately after clipping.
 //
 // Completion timestamps (ytDoneAt / bufferDoneAt) are written by the scheduler
@@ -1278,7 +1357,7 @@ function isClipFullyPosted(entry) {
   if (channel === 'podcast' && instagramConfigured()) {
     return entry.bufferStatus === 'done';
   }
-  // football / streamers, or Instagram not configured: YouTube only
+  // minddecoded / founders, or Instagram not configured: YouTube only
   return true;
 }
 
@@ -1421,7 +1500,8 @@ async function runScheduler() {
     }
   }
 
-  const anyConnected = getYoutubeAccounts().some(a => fs.existsSync(tokensFileFor(a.id)));
+  const connectedIds = connectedYoutubeAccountIds();
+  const anyConnected = connectedIds.size > 0;
 
   for (const [filename, entry] of Object.entries(schedule)) {
     if (!anyConnected) break;
@@ -1430,10 +1510,11 @@ async function runScheduler() {
     if (new Date(entry.scheduledAt) > now) continue;
     if (entry.retryAt && new Date(entry.retryAt) > now) continue;
 
-    // Route to the account for this clip's channel (podcast/football/streamers).
+    // Route to the account for this clip's channel (podcast/minddecoded/founders).
     // Entries created before multi-account support won't have a channel —
-    // normalizeChannel() defaults those to "podcast".
-    const accountId = entry.accountId || accountIdForChannel(normalizeChannel(entry.channel));
+    // normalizeChannel() defaults those to "podcast". Fall back to a connected
+    // legacy yt-1 account when the channel-specific yo-* tokens are missing.
+    const accountId = entry.accountId || resolveAccountIdForChannel(normalizeChannel(entry.channel), connectedIds);
     if (pausedAccounts.has(accountId)) continue;
     if (!fs.existsSync(tokensFileFor(accountId))) continue; // chosen account got disconnected — skip until reconnected
 

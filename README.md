@@ -11,7 +11,7 @@ ContentOS turns a YouTube URL into vertical clips, schedules them, and posts to 
 5. Cut 9:16 clips, burn captions, write titles
 6. Scheduler uploads due clips to YouTube and publishes Instagram Reels through Meta's Graph API
 
-Channels: `podcast` → Clipperz29, `football` → Footy29, `streamers` → kickclips2929.
+Channels: `podcast` → Clipperz29, `minddecoded` → MindDecoded29, `founders` → Founders29x. Legacy keys `football` and `streamers` still route to MindDecoded29 and Founders29x.
 
 ## Local run
 

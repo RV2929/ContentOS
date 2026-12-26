@@ -18,15 +18,17 @@ import json, sys, time, urllib.request
 schedule_path, base = sys.argv[1], sys.argv[2].rstrip("/")
 CHANNEL_ACCOUNT_MAP = {
     "podcast": "yo-1782235160731",
+    "minddecoded": "yo-1783518807860",
     "football": "yo-1783518807860",
+    "founders": "yo-1783880594361",
     "streamers": "yo-1783880594361",
 }
 
 def normalize(channel):
-    if channel == "football":
-        return "football"
-    if channel == "streamers":
-        return "streamers"
+    if channel in ("minddecoded", "football"):
+        return "minddecoded"
+    if channel in ("founders", "streamers"):
+        return "founders"
     return "podcast"
 
 with open(schedule_path) as f:

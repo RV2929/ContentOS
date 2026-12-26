@@ -13,7 +13,8 @@ if [ -n "${RAILWAY_PUBLIC_DOMAIN:-}" ]; then
 fi
 
 mkdir -p "$DATA_DIR" \
-  "$CLIPS_BASE_DIR/podcast" "$CLIPS_BASE_DIR/football" "$CLIPS_BASE_DIR/streamers" \
+  "$CLIPS_BASE_DIR/podcast" "$CLIPS_BASE_DIR/minddecoded" "$CLIPS_BASE_DIR/founders" \
+  "$CLIPS_BASE_DIR/football" "$CLIPS_BASE_DIR/streamers" \
   "$DOWNLOADS_DIR" \
   "$ROOT/dashboard/public/thumbnails"
 

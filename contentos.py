@@ -23,9 +23,11 @@ DASHBOARD_DIR = Path(__file__).parent / "dashboard"
 # Curated viral hashtags per channel niche — always guaranteed present in every
 # clip's description, alongside the AI-generated topical tags and speaker hashtag.
 CHANNEL_HASHTAGS = {
-    "podcast":   ["#podcast", "#podcastclips", "#interview", "#viral", "#fyp"],
-    "football":  ["#football", "#soccer", "#footballclips", "#viral", "#fyp"],
-    "streamers": ["#kick", "#streamer", "#gaming", "#twitch", "#viral", "#fyp"],
+    "podcast":     ["#podcast", "#podcastclips", "#interview", "#viral", "#fyp"],
+    "minddecoded": ["#mindset", "#psychology", "#facts", "#viral", "#fyp"],
+    "founders":    ["#founders", "#startup", "#entrepreneur", "#viral", "#fyp"],
+    "football":    ["#football", "#soccer", "#footballclips", "#viral", "#fyp"],
+    "streamers":   ["#kick", "#streamer", "#gaming", "#twitch", "#viral", "#fyp"],
 }
 
 # ── Step checks ──────────────────────────────────────────────────────────────
@@ -52,7 +54,8 @@ def run(url: str, model_size: str = "base", channel: str = "podcast", skip_capti
     Args:
         url:        YouTube URL
         model_size: WhisperX model ("tiny", "base", "small", "medium", "large-v2")
-        channel:    Which channel this content belongs to ("podcast", "football", or "streamers") —
+        channel:    Which channel this content belongs to ("podcast", "minddecoded", or "founders";
+                    legacy "football" / "streamers" aliases still work) —
                     tags the resulting schedule entries so uploads route to the right account
     """
     _check_api_key()
@@ -139,11 +142,10 @@ def _sync_to_github(label: str = "update") -> None:
         state         = json.loads(state_file.read_text())     if state_file.exists()     else {}
         schedule      = json.loads(sched_file.read_text())     if sched_file.exists()     else {}
 
-        # Clips now live in clips/podcast/, clips/football/, and clips/streamers/
-        # — fall back to the flat clips/ dir too in case anything hasn't been
-        # migrated yet.
+        # Clips live in clips/podcast/, clips/minddecoded/, and clips/founders/.
+        # Legacy football/streamers folders and the flat clips/ dir are still scanned.
         mp4_paths = []
-        for sub in ("podcast", "football", "streamers", "."):
+        for sub in ("podcast", "minddecoded", "founders", "football", "streamers", "."):
             d = clips_dir / sub if sub != "." else clips_dir
             if d.exists():
                 mp4_paths.extend(d.glob("*.mp4"))
@@ -214,7 +216,7 @@ def _generate_metadata(
     # timestamps); the guest/speaker is almost always named in the first paragraph.
     video_description = (video_meta.get("description") or "")[:500]
 
-    channel_hashtags = CHANNEL_HASHTAGS[normalize_channel(channel)]
+    channel_hashtags = CHANNEL_HASHTAGS.get(normalize_channel(channel), CHANNEL_HASHTAGS["podcast"])
     channel_hashtags_str = " ".join(channel_hashtags)
 
     # Map each output path to its clip data via the numeric index in the filename (_clip01_, etc.)
