@@ -23,4 +23,18 @@ describe('duplicate URL guard', () => {
     assert.equal(findDuplicateQueueItem(queue, 'https://youtu.be/failedVideo1'), null);
     assert.equal(findDuplicateQueueItem(queue, 'https://youtu.be/brandNewVid'), null);
   });
+
+  it('blocks pending, processing, scheduled, and done URLs but allows failed retries', () => {
+    const blocked = ['pending', 'queued', 'processing', 'downloading', 'transcribing', 'generating_clips', 'scheduled', 'done'];
+    for (const status of blocked) {
+      const queue = { queue: [{ id: status, url: 'https://youtu.be/retryVid0001', status }] };
+      const dup = findDuplicateQueueItem(queue, 'https://www.youtube.com/watch?v=retryVid0001');
+      assert.equal(dup.id, status, `expected ${status} to block re-queue`);
+    }
+
+    const failedOnly = {
+      queue: [{ id: 'failed-1', url: 'https://youtu.be/retryVid0001', status: 'failed' }],
+    };
+    assert.equal(findDuplicateQueueItem(failedOnly, 'https://youtu.be/retryVid0001'), null);
+  });
 });

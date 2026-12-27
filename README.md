@@ -42,11 +42,12 @@ cd dashboard && npm start
 | `YT_TOKENS_JSON` | `{ "<accountId>": { ...tokens } }` map, written per account if missing |
 | `IG_USER_ID` | Instagram professional account id |
 | `IG_ACCESS_TOKEN` | Instagram Graph API token with content publishing |
-| `YT_POT_PROVIDER` | `1` (default) enables the yt-dlp PO-token provider plugin |
-| `YT_POT_PROVIDER_URL` | Optional bgutil HTTP provider URL |
 | `YT_COOKIES_B64` | Optional base64 Netscape cookies for YouTube bot checks |
 | `YT_COOKIES_FILE` | Optional path to a cookies file |
 | `YT_PROXY` | Optional proxy URL for yt-dlp |
+| `BGUTIL_POT_URL` | Optional bgutil HTTP provider URL. The plugin stays disabled unless this or `YT_POT_PROVIDER_URL` is set |
+| `YT_POT_PROVIDER_URL` | Alias for `BGUTIL_POT_URL` |
+| `YT_PLAYER_CLIENT` | Optional comma-separated yt-dlp YouTube player clients |
 | `DELETE_SOURCE_AFTER_CLIP` | `1` (default) deletes the source download after clips render |
 | `DELETE_CLIPS_AFTER_UPLOAD` | `1` (default) deletes a clip `.mp4` after every enabled platform succeeds |
 | `CLEANUP_HOLD_MS` | Extra delay before clip deletion. Default `0` |
@@ -93,7 +94,7 @@ Word captions sit in the lower blurred 9:16 band so they do not collide with sub
 
 ## YouTube downloads on cloud IPs
 
-Datacenter hosts often hit YouTube's bot check. ContentOS installs `bgutil-ytdlp-pot-provider` by default. If the host is still blocked, set `YT_COOKIES_B64` and/or `YT_PROXY`.
+Datacenter hosts often hit YouTube's bot check. The Railway image installs Deno, Node 22, and `yt-dlp[default]` so YouTube's `n` challenge can be solved. Set `YT_COOKIES_B64` and/or `YT_PROXY` when the host is still blocked. The bgutil PO-token plugin is installed but stays disabled unless `BGUTIL_POT_URL` or `YT_POT_PROVIDER_URL` points at a running provider.
 
 ## Tests
 

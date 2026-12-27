@@ -9,7 +9,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DOWNLOADS_DIR=/data/downloads \
     TRANSCRIBER=faster-whisper \
     WHISPER_COMPUTE_TYPE=int8 \
-    NODE_ENV=production
+    NODE_ENV=production \
+    DENO_INSTALL=/usr/local
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bash \
@@ -22,14 +23,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libgl1 \
         libglib2.0-0 \
         libsndfile1 \
+        unzip \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
+    && curl -fsSL https://deno.land/install.sh | sh -s -- -y \
+    && deno --version \
+    && node --version \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt \
+    && yt-dlp --version \
+    && python3 -c "import yt_dlp_ejs; print('yt-dlp-ejs', getattr(yt_dlp_ejs, '__version__', 'installed'))"
 
 COPY dashboard/package.json /app/dashboard/package.json
 RUN cd /app/dashboard && npm install --omit=dev

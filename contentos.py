@@ -124,6 +124,14 @@ def run(url: str, model_size: str = "base", channel: str = "podcast", skip_capti
     return output_paths
 
 
+def _is_git_work_tree(start: Path) -> bool:
+    current = start.resolve()
+    for candidate in (current, *current.parents):
+        if (candidate / ".git").exists():
+            return True
+    return False
+
+
 def _sync_to_github(label: str = "update") -> None:
     """
     Write clips-data.json from current state/schedule/clips, then git push
@@ -177,6 +185,9 @@ def _sync_to_github(label: str = "update") -> None:
             "lastUpdated": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
             "clips": clips,
         })
+
+        if not _is_git_work_tree(DASHBOARD_DIR):
+            return
 
         subprocess.run(
             ["git", "add", "public/clips-data.json", "public/thumbnails/"],
