@@ -598,9 +598,9 @@
   <div id="clips-view">
   <!-- ── Channel tabs ── -->
   <div class="channel-tabs" id="channel-tabs">
-    <button class="channel-tab active" data-channel="podcast">🎙 Podcast</button>
-    <button class="channel-tab" data-channel="football">⚽ Football</button>
-    <button class="channel-tab" data-channel="streamers">🎮 Streamers</button>
+    <button class="channel-tab active" data-channel="podcast">Clipperz29</button>
+    <button class="channel-tab" data-channel="minddecoded">MindDecoded29</button>
+    <button class="channel-tab" data-channel="founders">Founders29x</button>
   </div>
 
   <!-- ── URL Queue ── -->
@@ -642,8 +642,9 @@
       <input type="text" id="perf-search" class="perf-search-input" placeholder="Search clips…" autocomplete="off">
       <select class="perf-select" id="perf-channel-filter">
         <option value="all">All channels</option>
-        <option value="podcast">🎙 Podcast</option>
-        <option value="football">⚽ Football</option>
+        <option value="podcast">Clipperz29</option>
+        <option value="minddecoded">MindDecoded29</option>
+        <option value="founders">Founders29x</option>
       </select>
       <select class="perf-select" id="perf-platform-filter">
         <option value="all">All platforms</option>
@@ -752,11 +753,16 @@
 
 <div class="toast" id="toast"></div>
 
+<script src="/dashboardMode.js"></script>
 <script>
 // ── Constants ─────────────────────────────────────────────────────────────────
 
-// True when served from Vercel (not localhost). Enables read-only mode.
-const IS_READONLY = !['localhost', '127.0.0.1'].includes(location.hostname);
+// Start read-only on the static Vercel mirror. Local, Railway, and other
+// Express hosts stay interactive unless /api/health is unavailable.
+let IS_READONLY = DashboardMode.computeReadonly({
+  hostname: location.hostname,
+  healthAvailable: !DashboardMode.isStaticMirrorHost(location.hostname),
+});
 
 const PLATFORM_META = {
   youtube:   { label: 'YouTube',   icon: '▶', iconClass: 'pi-youtube'   },
@@ -764,18 +770,25 @@ const PLATFORM_META = {
   instagram: { label: 'Instagram', icon: '◈', iconClass: 'pi-instagram' }
 };
 
-// Which YouTube account each channel tab uploads to (mirrors server.js CHANNEL_ACCOUNT_MAP).
+// Which YouTube account each channel tab uploads to (mirrors schedulerLogic.js).
 const CHANNEL_ACCOUNT_MAP = {
-  podcast:   'yo-1782235160731', // Clipperz29
-  football:  'yo-1783518807860', // Footy29
-  streamers: 'yo-1783880594361', // kickclips2929
+  podcast:     'yo-1782235160731', // Clipperz29
+  minddecoded: 'yo-1783518807860', // MindDecoded29
+  football:    'yo-1783518807860', // legacy alias
+  founders:    'yo-1783880594361', // Founders29x
+  streamers:   'yo-1783880594361', // legacy alias
 };
+
+function canonicalChannel(channel) {
+  if (channel === 'minddecoded' || channel === 'football') return 'minddecoded';
+  if (channel === 'founders' || channel === 'streamers') return 'founders';
+  return 'podcast';
+}
 
 // ── Channel tabs ──────────────────────────────────────────────────────────────
 
-let currentChannel = ['football', 'streamers'].includes(localStorage.getItem('contentos_channel'))
-  ? localStorage.getItem('contentos_channel')
-  : 'podcast';
+const storedChannel = canonicalChannel(localStorage.getItem('contentos_channel'));
+let currentChannel = storedChannel;
 
 function setChannel(channel) {
   currentChannel = channel;
@@ -841,7 +854,7 @@ function renderPerformance() {
   const body = document.getElementById('perf-table-body');
 
   let rows = performanceData;
-  if (perfChannelFilter !== 'all') rows = rows.filter(r => (r.channel || 'podcast') === perfChannelFilter);
+  if (perfChannelFilter !== 'all') rows = rows.filter(r => canonicalChannel(r.channel) === perfChannelFilter);
   if (perfPlatformFilter !== 'all') rows = rows.filter(r => r.platform === perfPlatformFilter);
   if (perfSearch) {
     const q = perfSearch.toLowerCase();
@@ -877,7 +890,7 @@ function renderPerformance() {
     const clipCell = r.externalLink
       ? `<a href="${r.externalLink}" target="_blank" rel="noopener">${title}</a>`
       : title;
-    const channelLabel = { football: '⚽ Football', streamers: '🎮 Streamers' }[r.channel] || '🎙 Podcast';
+    const channelLabel = { minddecoded: 'MindDecoded29', founders: 'Founders29x' }[canonicalChannel(r.channel)] || 'Clipperz29';
     const posted = r.postedAt ? formatPostedAt(r.postedAt) : '—';
     return `<tr>
       <td>${clipCell}</td>
@@ -981,7 +994,7 @@ function renderQueue() {
   const itemsEl = document.getElementById('queue-items');
   const emptyEl = document.getElementById('queue-empty');
   const countEl = document.getElementById('queue-count-pill');
-  const channelItems = queueData.filter(i => (i.channel || 'podcast') === currentChannel);
+  const channelItems = queueData.filter(i => canonicalChannel(i.channel) === currentChannel);
   const visible = channelItems.filter(i => QUEUE_VIEW_STATUSES[queueView].has(i.status));
 
   // Count pill shows only in-progress items for this channel, regardless of which view is open
@@ -1157,7 +1170,7 @@ async function loadData() {
 }
 
 function updateStats() {
-  const clips = allClips.filter(c => (c.channel || 'podcast') === currentChannel);
+  const clips = allClips.filter(c => canonicalChannel(c.channel) === currentChannel);
   const r = clips.filter(c => c.status === 'ready' && !c.scheduleStatus).length;
   const s = clips.filter(c => c.scheduleStatus === 'pending' || c.scheduleStatus === 'uploading').length;
   const p = clips.filter(c => c.status === 'posted').length;
@@ -1330,7 +1343,7 @@ function parseClip(filename) {
 
 function renderClips() {
   const grid = document.getElementById('clips-grid');
-  const channelClips = allClips.filter(c => (c.channel || 'podcast') === currentChannel);
+  const channelClips = allClips.filter(c => canonicalChannel(c.channel) === currentChannel);
   const filtered = currentFilter === 'all'
     ? channelClips
     : currentFilter === 'scheduled'
@@ -1718,7 +1731,7 @@ function openUploadModal(filename) {
     acctSel.innerHTML = `<option value="">No connected YouTube accounts</option>`;
     uploadAccountId = null;
   } else {
-    const channelAccountId = CHANNEL_ACCOUNT_MAP[clip?.channel || currentChannel];
+    const channelAccountId = CHANNEL_ACCOUNT_MAP[canonicalChannel(clip?.channel || currentChannel)];
     const preferred = (clip?.platform === 'youtube' && connected.some(a => a.id === clip.account))
       ? clip.account
       : connected.some(a => a.id === channelAccountId) ? channelAccountId : connected[0].id;
@@ -2047,8 +2060,20 @@ function toast(msg) {
 
 // ── Init ──────────────────────────────────────────────────────────────────────
 
-if (IS_READONLY) {
-  // Hide controls that only work locally
+async function detectHealthAvailable() {
+  try {
+    const res = await fetch('/api/health', { cache: 'no-store' });
+    if (!res.ok) return false;
+    const data = await res.json();
+    return !!(data && data.ok);
+  } catch {
+    return false;
+  }
+}
+
+function applyReadonlyChrome() {
+  if (!IS_READONLY) return;
+  // Hide controls that only work on a live Express backend
   document.getElementById('yt-header-btn').style.display  = 'none';
   document.getElementById('accounts-btn').style.display   = 'none';
 
@@ -2064,8 +2089,18 @@ if (IS_READONLY) {
   setInterval(loadData, 60_000);
 }
 
-initQueue();
-loadData().then(() => window.dispatchEvent(new Event('ytLoaded')));
+(async function bootDashboard() {
+  const healthAvailable = DashboardMode.isStaticMirrorHost(location.hostname)
+    ? false
+    : await detectHealthAvailable();
+  IS_READONLY = DashboardMode.computeReadonly({
+    hostname: location.hostname,
+    healthAvailable,
+  });
+  applyReadonlyChrome();
+  initQueue();
+  loadData().then(() => window.dispatchEvent(new Event('ytLoaded')));
+})();
 </script>
 
 </body>

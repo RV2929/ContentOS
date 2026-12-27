@@ -1,7 +1,7 @@
 """
 Per-channel daily posting queue.
 
-Caps each channel (podcast, football, streamers) at DAILY_CAP_YT YouTube uploads
+Caps each channel (podcast, minddecoded, founders) at DAILY_CAP_YT YouTube uploads
 and DAILY_CAP_IG Instagram/Buffer posts per calendar day (system local time),
 spread evenly across the full 24 hours. When a day fills up, overflow rolls to
 the next day, then the next, etc. — first-in-first-out across whatever order
@@ -26,13 +26,15 @@ ACTIVE_STATUSES = ("pending", "uploading", "done")
 
 
 def normalize_channel(channel: str | None) -> str:
-    """Mirror dashboard/server.js's normalizeChannel(): "football" and
-    "streamers" are distinct, everything else (including missing/unknown)
-    is "podcast"."""
-    if channel == "football":
-        return "football"
-    if channel == "streamers":
-        return "streamers"
+    """Mirror dashboard/lib/schedulerLogic.js normalizeChannel().
+
+    Canonical keys are podcast / minddecoded / founders. Legacy football and
+    streamers aliases still map onto MindDecoded29 and Founders29x.
+    """
+    if channel in ("minddecoded", "football"):
+        return "minddecoded"
+    if channel in ("founders", "streamers"):
+        return "founders"
     return "podcast"
 
 

@@ -26,9 +26,9 @@ SOUNDS_DIR = os.path.join(os.path.dirname(__file__), "sounds")
 
 
 def clips_dir_for(channel: str = "podcast") -> str:
-    """clips/<channel>/ — keeps podcast, football, and streamers output physically separate."""
-    channel = channel if channel in ("podcast", "football", "streamers") else "podcast"
-    return os.path.join(CLIPS_DIR, channel)
+    """clips/<channel>/ — keeps Clipperz29, MindDecoded29, and Founders29x output separate."""
+    from scheduler_queue import normalize_channel
+    return os.path.join(CLIPS_DIR, normalize_channel(channel))
 
 THUMBNAILS_DIR = str(thumbnails_dir())
 _WHOOSH_PATH = os.path.join(SOUNDS_DIR, "whoosh.wav")
@@ -758,7 +758,7 @@ def process_clips(
 
 if __name__ == "__main__":
     if len(sys.argv) < 3:
-        print("Usage: python clipper.py <video.mp4> <clips.json> [--channel podcast|football|streamers]")
+        print("Usage: python clipper.py <video.mp4> <clips.json> [--channel podcast|minddecoded|founders]")
         print("  Outputs vertical MP4s to clips/<channel>/.")
         sys.exit(1)
 

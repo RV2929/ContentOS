@@ -9,7 +9,11 @@ const {
   applyTransientRetry,
   instagramReady,
   resolveRetryAccountId,
+  resolveAccountIdForChannel,
   shouldDeleteClip,
+  normalizeChannel,
+  accountIdForChannel,
+  DEFAULT_YOUTUBE_ACCOUNTS,
 } = require('../dashboard/lib/schedulerLogic');
 
 describe('classifyUploadError', () => {
@@ -85,6 +89,44 @@ describe('retry routing', () => {
     assert.equal(resolveRetryAccountId({ channel: 'football' }), 'yo-1783518807860');
     assert.equal(resolveRetryAccountId({ channel: 'streamers' }), 'yo-1783880594361');
     assert.equal(resolveRetryAccountId({ channel: 'podcast' }), 'yo-1782235160731');
+    assert.equal(resolveRetryAccountId({ channel: 'minddecoded' }), 'yo-1783518807860');
+    assert.equal(resolveRetryAccountId({ channel: 'founders' }), 'yo-1783880594361');
+  });
+});
+
+describe('channel routing', () => {
+  it('canonicalizes rebranded keys and legacy aliases', () => {
+    assert.equal(normalizeChannel('podcast'), 'podcast');
+    assert.equal(normalizeChannel('minddecoded'), 'minddecoded');
+    assert.equal(normalizeChannel('football'), 'minddecoded');
+    assert.equal(normalizeChannel('founders'), 'founders');
+    assert.equal(normalizeChannel('streamers'), 'founders');
+    assert.equal(normalizeChannel('unknown'), 'podcast');
+  });
+
+  it('maps each channel onto the matching rebranded YouTube account', () => {
+    assert.equal(accountIdForChannel('podcast'), 'yo-1782235160731');
+    assert.equal(accountIdForChannel('minddecoded'), 'yo-1783518807860');
+    assert.equal(accountIdForChannel('football'), 'yo-1783518807860');
+    assert.equal(accountIdForChannel('founders'), 'yo-1783880594361');
+    assert.equal(accountIdForChannel('streamers'), 'yo-1783880594361');
+    assert.deepEqual(
+      DEFAULT_YOUTUBE_ACCOUNTS.map(a => [a.id, a.name]),
+      [
+        ['yo-1782235160731', 'Clipperz29'],
+        ['yo-1783518807860', 'MindDecoded29'],
+        ['yo-1783880594361', 'Founders29x'],
+      ],
+    );
+  });
+
+  it('falls back to a connected legacy yt-1 account', () => {
+    assert.equal(resolveAccountIdForChannel('podcast', ['yt-1']), 'yt-1');
+    assert.equal(resolveAccountIdForChannel('minddecoded', ['yt-1']), 'yt-1');
+    assert.equal(
+      resolveAccountIdForChannel('founders', ['yo-1783880594361', 'yt-1']),
+      'yo-1783880594361',
+    );
   });
 });
 
@@ -93,5 +135,7 @@ describe('clip cleanup', () => {
     assert.equal(shouldDeleteClip({ status: 'done', channel: 'podcast', bufferStatus: 'pending' }), false);
     assert.equal(shouldDeleteClip({ status: 'done', channel: 'podcast', bufferStatus: 'done' }), true);
     assert.equal(shouldDeleteClip({ status: 'done', channel: 'football' }), true);
+    assert.equal(shouldDeleteClip({ status: 'done', channel: 'minddecoded' }), true);
+    assert.equal(shouldDeleteClip({ status: 'done', channel: 'founders' }), true);
   });
 });
