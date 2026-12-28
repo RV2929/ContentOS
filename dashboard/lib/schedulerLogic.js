@@ -4,6 +4,26 @@ const MAX_UPLOAD_RETRIES = 5;
 const BASE_BACKOFF_MS = 30 * 1000;
 const MAX_BACKOFF_MS = 30 * 60 * 1000;
 const LEGACY_FALLBACK_ACCOUNT_ID = 'yt-1';
+const DEFAULT_DAILY_CAP_YT = 20;
+const DEFAULT_DAILY_CAP_IG = 20;
+
+function positiveIntFromEnv(names, fallback) {
+  for (const name of names) {
+    const raw = process.env[name];
+    if (raw == null || String(raw).trim() === '') continue;
+    const value = parseInt(raw, 10);
+    if (Number.isFinite(value) && value > 0) return value;
+  }
+  return fallback;
+}
+
+function dailyYoutubeCap() {
+  return positiveIntFromEnv(['YT_DAILY_CAP', 'DAILY_UPLOAD_CAP', 'DAILY_CAP_YT'], DEFAULT_DAILY_CAP_YT);
+}
+
+function dailyInstagramCap() {
+  return positiveIntFromEnv(['IG_DAILY_CAP', 'DAILY_CAP_IG'], DEFAULT_DAILY_CAP_IG);
+}
 
 const CHANNEL_ACCOUNT_MAP = {
   podcast: 'yo-1782235160731',
@@ -168,10 +188,14 @@ function resolveRetryAccountId(entry) {
 
 module.exports = {
   MAX_UPLOAD_RETRIES,
+  DEFAULT_DAILY_CAP_YT,
+  DEFAULT_DAILY_CAP_IG,
   CHANNEL_ACCOUNT_MAP,
   CHANNEL_CLIP_FOLDERS,
   DEFAULT_YOUTUBE_ACCOUNTS,
   LEGACY_FALLBACK_ACCOUNT_ID,
+  dailyYoutubeCap,
+  dailyInstagramCap,
   normalizeChannel,
   accountIdForChannel,
   resolveAccountIdForChannel,

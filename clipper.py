@@ -287,37 +287,49 @@ def _detect_face_x(video_path: str, start: float, end: float) -> float:
     if not _OPENCV:
         return 0.5
 
-    cascade = _cv2.CascadeClassifier(
-        _cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-    )
-    cap = _cv2.VideoCapture(video_path)
-    fps = cap.get(_cv2.CAP_PROP_FPS) or 25.0
-    total = int(cap.get(_cv2.CAP_PROP_FRAME_COUNT))
-    frame_w = int(cap.get(_cv2.CAP_PROP_FRAME_WIDTH))
+    # OpenCV 5 removed CascadeClassifier and the Haar cascade XML files.
+    if not hasattr(_cv2, "CascadeClassifier") or not hasattr(_cv2, "data"):
+        return 0.5
+    cascade_path = getattr(_cv2.data, "haarcascades", "") + "haarcascade_frontalface_default.xml"
+    if not cascade_path or not os.path.isfile(cascade_path):
+        return 0.5
 
-    start_f = int(start * fps)
-    end_f = min(int(end * fps), total - 1)
-    n = 8
-    samples = [
-        int(start_f + (end_f - start_f) * i / max(n - 1, 1))
-        for i in range(n)
-    ]
+    cap = None
+    try:
+        cascade = _cv2.CascadeClassifier(cascade_path)
+        if cascade.empty():
+            return 0.5
+        cap = _cv2.VideoCapture(video_path)
+        fps = cap.get(_cv2.CAP_PROP_FPS) or 25.0
+        total = int(cap.get(_cv2.CAP_PROP_FRAME_COUNT))
+        frame_w = int(cap.get(_cv2.CAP_PROP_FRAME_WIDTH)) or 1
 
-    face_xs = []
-    for fnum in samples:
-        cap.set(_cv2.CAP_PROP_POS_FRAMES, fnum)
-        ret, frame = cap.read()
-        if not ret:
-            continue
-        gray = _cv2.cvtColor(frame, _cv2.COLOR_BGR2GRAY)
-        faces = cascade.detectMultiScale(
-            gray, scaleFactor=1.1, minNeighbors=5, minSize=(50, 50)
-        )
-        if len(faces):
-            x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
-            face_xs.append((x + w / 2) / frame_w)
+        start_f = int(start * fps)
+        end_f = min(int(end * fps), max(total - 1, 0))
+        n = 8
+        samples = [
+            int(start_f + (end_f - start_f) * i / max(n - 1, 1))
+            for i in range(n)
+        ]
 
-    cap.release()
+        face_xs = []
+        for fnum in samples:
+            cap.set(_cv2.CAP_PROP_POS_FRAMES, fnum)
+            ret, frame = cap.read()
+            if not ret:
+                continue
+            gray = _cv2.cvtColor(frame, _cv2.COLOR_BGR2GRAY)
+            faces = cascade.detectMultiScale(
+                gray, scaleFactor=1.1, minNeighbors=5, minSize=(50, 50)
+            )
+            if len(faces):
+                x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
+                face_xs.append((x + w / 2) / frame_w)
+    except Exception:
+        return 0.5
+    finally:
+        if cap is not None:
+            cap.release()
 
     if not face_xs:
         return 0.5

@@ -15,7 +15,27 @@ import datetime
 import os
 import zoneinfo
 
-DAILY_CAP_YT = 10   # YouTube uploads per channel per day (144-min spacing)
+
+def _positive_int_env(*names: str, default: int) -> int:
+    for name in names:
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            continue
+        try:
+            value = int(raw)
+        except ValueError:
+            continue
+        if value > 0:
+            return value
+    return default
+
+
+def daily_cap_yt() -> int:
+    """YouTube uploads per channel per day. Default 20; override with env."""
+    return _positive_int_env("YT_DAILY_CAP", "DAILY_UPLOAD_CAP", "DAILY_CAP_YT", default=20)
+
+
+DAILY_CAP_YT = daily_cap_yt()   # YouTube uploads per channel per day (72-min spacing at 20)
 DAILY_CAP_IG = 20   # Instagram/Buffer posts per channel per day (72-min spacing)
 DAILY_CAP = DAILY_CAP_YT  # default used by allocate_slots() and reslot_backlog.py
 
@@ -50,7 +70,8 @@ def _local_zone() -> datetime.tzinfo:
 def _slot_datetime(day: datetime.date, slot_index: int, tz: datetime.tzinfo) -> datetime.datetime:
     """The local datetime for the Nth (0-based) posting slot of a given day,
     evenly spaced across the full 24 hours."""
-    total_minutes = int(slot_index * (24 * 60) / DAILY_CAP)
+    cap = max(daily_cap_yt(), 1)
+    total_minutes = int(slot_index * (24 * 60) / cap)
     hour, minute = divmod(total_minutes, 60)
     return datetime.datetime(day.year, day.month, day.day, hour, minute, tzinfo=tz)
 
@@ -73,6 +94,7 @@ def allocate_slots(
     now = (now or datetime.datetime.now(tz)).astimezone(tz)
     channel = normalize_channel(channel)
     reassigning = set(filenames)
+    cap = daily_cap_yt()
 
     # How many posts are already committed to each day for this channel,
     # from entries we are NOT re-slotting right now.
@@ -105,14 +127,14 @@ def allocate_slots(
     for fname in filenames:
         while True:
             real_used = fixed_counts.get(day, 0) + assigned_counts.get(day, 0)
-            if real_used >= DAILY_CAP:
+            if real_used >= cap:
                 day += datetime.timedelta(days=1)
                 continue
 
             claimed = claimed_slot_idx.setdefault(day, set())
             chosen_idx = None
             chosen_dt = None
-            for idx in range(DAILY_CAP):
+            for idx in range(cap):
                 if idx in claimed:
                     continue
                 candidate = _slot_datetime(day, idx, tz)

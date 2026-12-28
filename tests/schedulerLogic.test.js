@@ -14,6 +14,7 @@ const {
   normalizeChannel,
   accountIdForChannel,
   DEFAULT_YOUTUBE_ACCOUNTS,
+  dailyYoutubeCap,
 } = require('../dashboard/lib/schedulerLogic');
 
 describe('classifyUploadError', () => {
@@ -127,6 +128,45 @@ describe('channel routing', () => {
       resolveAccountIdForChannel('founders', ['yo-1783880594361', 'yt-1']),
       'yo-1783880594361',
     );
+  });
+});
+
+describe('daily YouTube cap', () => {
+  it('defaults to 20 uploads per channel per day', () => {
+    const previous = {
+      YT_DAILY_CAP: process.env.YT_DAILY_CAP,
+      DAILY_UPLOAD_CAP: process.env.DAILY_UPLOAD_CAP,
+      DAILY_CAP_YT: process.env.DAILY_CAP_YT,
+    };
+    delete process.env.YT_DAILY_CAP;
+    delete process.env.DAILY_UPLOAD_CAP;
+    delete process.env.DAILY_CAP_YT;
+    try {
+      assert.equal(dailyYoutubeCap(), 20);
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value == null) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it('honors YT_DAILY_CAP and DAILY_UPLOAD_CAP', () => {
+    const previousYt = process.env.YT_DAILY_CAP;
+    const previousUpload = process.env.DAILY_UPLOAD_CAP;
+    try {
+      process.env.YT_DAILY_CAP = '8';
+      delete process.env.DAILY_UPLOAD_CAP;
+      assert.equal(dailyYoutubeCap(), 8);
+      delete process.env.YT_DAILY_CAP;
+      process.env.DAILY_UPLOAD_CAP = '14';
+      assert.equal(dailyYoutubeCap(), 14);
+    } finally {
+      if (previousYt == null) delete process.env.YT_DAILY_CAP;
+      else process.env.YT_DAILY_CAP = previousYt;
+      if (previousUpload == null) delete process.env.DAILY_UPLOAD_CAP;
+      else process.env.DAILY_UPLOAD_CAP = previousUpload;
+    }
   });
 });
 
