@@ -7,6 +7,7 @@ const execAsync = promisify(exec);
 const { google } = require('googleapis');
 const { loadJSON, saveJSON } = require('./lib/jsonStore');
 const { extractVideoId, findDuplicateQueueItem } = require('./lib/queueGuard');
+const { hasGitMetadata } = require('./lib/gitSync');
 const {
   CONTENTOS_DIR,
   dataDir,
@@ -197,6 +198,10 @@ async function syncToGitHub(label) {
     });
 
     saveJSON(CLIPS_DATA_FILE, { lastUpdated: new Date().toISOString(), clips });
+
+    // Railway copies the app into /app without .git. Skip quietly instead of
+    // logging "fatal: not a git repository" on every dashboard sync.
+    if (!hasGitMetadata(__dirname) && !hasGitMetadata(CONTENTOS_DIR)) return;
 
     await execAsync('git add public/clips-data.json public/thumbnails/ public/queue-data.json', { cwd: __dirname });
     try {

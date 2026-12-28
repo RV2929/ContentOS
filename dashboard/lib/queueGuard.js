@@ -16,8 +16,13 @@ function extractVideoId(url) {
   return null;
 }
 
+// Block re-queue while a URL is waiting, in flight, scheduled, or already done.
+// Failed attempts can be submitted again. `pending` / `processing` cover older
+// or generic status names alongside the dashboard's queued/download pipeline.
 const ACTIVE_QUEUE_STATUSES = new Set([
+  'pending',
   'queued',
+  'processing',
   'downloading',
   'transcribing',
   'generating_clips',
