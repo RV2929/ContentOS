@@ -36,7 +36,8 @@ WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt \
     && yt-dlp --version \
-    && python3 -c "import yt_dlp_ejs; print('yt-dlp-ejs', getattr(yt_dlp_ejs, '__version__', 'installed'))"
+    && python3 -c "import yt_dlp_ejs; print('yt-dlp-ejs', getattr(yt_dlp_ejs, '__version__', 'installed'))" \
+    && python3 -c "import av, cv2; major=int(av.__version__.split('.')[0]); assert 11 <= major < 19, av.__version__; assert hasattr(cv2, 'CascadeClassifier'), cv2.__version__; print('av', av.__version__, '| opencv', cv2.__version__)"
 
 COPY dashboard/package.json /app/dashboard/package.json
 RUN cd /app/dashboard && npm install --omit=dev

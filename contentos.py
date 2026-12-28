@@ -45,6 +45,22 @@ def _header(step: int, title: str) -> None:
     print(f"{'─' * 50}")
 
 
+def _delete_source_enabled() -> bool:
+    return os.environ.get("DELETE_SOURCE_AFTER_CLIP", "1").strip().lower() not in ("0", "false", "no")
+
+
+def cleanup_source_download(video_path: str | None) -> None:
+    """Drop the downloaded source MP4 so failed retries do not fill /data."""
+    if not video_path or not _delete_source_enabled():
+        return
+    try:
+        if os.path.isfile(video_path):
+            os.unlink(video_path)
+            print(f"  Deleted source download: {os.path.basename(video_path)}")
+    except OSError as exc:
+        print(f"  Warning: could not delete source download ({exc})")
+
+
 # ── Main pipeline ─────────────────────────────────────────────────────────────
 
 def run(url: str, model_size: str = "base", channel: str = "podcast", skip_captions: bool = False) -> list[str]:
@@ -60,68 +76,64 @@ def run(url: str, model_size: str = "base", channel: str = "podcast", skip_capti
     """
     _check_api_key()
     total_start = time.time()
+    video_path = None
 
-    # ── 1. Download ───────────────────────────────────────────────────────────
-    _header(1, "Download")
-    from downloader import download_video
-    video_path, video_meta = download_video(url)
+    try:
+        # ── 1. Download ───────────────────────────────────────────────────────────
+        _header(1, "Download")
+        from downloader import download_video
+        video_path, video_meta = download_video(url)
 
-    # ── 2. Transcribe ─────────────────────────────────────────────────────────
-    _header(2, "Transcribe")
-    from transcriber import transcribe
-    transcript_path = transcribe(video_path, model_size=model_size)
+        # ── 2. Transcribe ─────────────────────────────────────────────────────────
+        _header(2, "Transcribe")
+        from transcriber import transcribe
+        transcript_path = transcribe(video_path, model_size=model_size)
 
-    # ── 3. Analyze ────────────────────────────────────────────────────────────
-    _header(3, "Find viral moments (Claude)")
-    from analyzer import find_viral_clips, save_clips_json
-    clips = find_viral_clips(transcript_path)
+        # ── 3. Analyze ────────────────────────────────────────────────────────────
+        _header(3, "Find viral moments (Claude)")
+        from analyzer import find_viral_clips, save_clips_json
+        clips = find_viral_clips(transcript_path)
 
-    if not clips:
-        print("\nNo viral clips found. Try a longer video with more varied content.")
-        return []
+        if not clips:
+            print("\nNo viral clips found. Try a longer video with more varied content.")
+            return []
 
-    from clipper import process_clips
+        from clipper import process_clips
 
-    clips_json_path = save_clips_json(clips, transcript_path)
+        clips_json_path = save_clips_json(clips, transcript_path)
 
-    # ── 4. Cut + crop + captions ──────────────────────────────────────────
-    _header(4, "Cut, crop to 9:16, burn captions")
-    output_paths = process_clips(
-        video_path, clips_json_path, transcript_path, channel=channel, skip_captions=skip_captions,
-    )
+        # ── 4. Cut + crop + captions ──────────────────────────────────────────
+        _header(4, "Cut, crop to 9:16, burn captions")
+        output_paths = process_clips(
+            video_path, clips_json_path, transcript_path, channel=channel, skip_captions=skip_captions,
+        )
 
-    # Source downloads are large; drop the video as soon as clips exist so disk
-    # usage stays tiny. Transcript/clips JSON are kept only if clipping failed.
-    if output_paths and os.environ.get("DELETE_SOURCE_AFTER_CLIP", "1").strip() not in ("0", "false", "no"):
-        try:
-            if os.path.exists(video_path):
-                os.unlink(video_path)
-                print(f"  Deleted source download: {os.path.basename(video_path)}")
-        except OSError as exc:
-            print(f"  Warning: could not delete source download ({exc})")
+        # ── 5. Generate titles & schedule uploads ────────────────────────────────
+        if output_paths:
+            _header(5, "Generate titles & schedule uploads")
+            metadata = _generate_metadata(output_paths, clips, video_path, video_meta, channel)
+            _schedule_clips(output_paths, clips, metadata, channel)
 
-    # ── 5. Generate titles & schedule uploads ────────────────────────────────
-    if output_paths:
-        _header(5, "Generate titles & schedule uploads")
-        metadata = _generate_metadata(output_paths, clips, video_path, video_meta, channel)
-        _schedule_clips(output_paths, clips, metadata, channel)
+        # ── 6. Sync to GitHub so Vercel dashboard reflects new clips ─────────────
+        if output_paths:
+            _header(6, "Sync clip data to GitHub")
+            _sync_to_github(f"{len(output_paths)} clip(s) from {os.path.basename(video_path)}")
 
-    # ── 6. Sync to GitHub so Vercel dashboard reflects new clips ─────────────
-    if output_paths:
-        _header(6, "Sync clip data to GitHub")
-        _sync_to_github(f"{len(output_paths)} clip(s) from {os.path.basename(video_path)}")
+        # ── Summary ───────────────────────────────────────────────────────────────
+        elapsed = time.time() - total_start
+        mins, secs = divmod(int(elapsed), 60)
 
-    # ── Summary ───────────────────────────────────────────────────────────────
-    elapsed = time.time() - total_start
-    mins, secs = divmod(int(elapsed), 60)
+        print(f"\n{'═' * 50}")
+        print(f"  Done in {mins}m {secs}s — {len(output_paths)} clip(s) ready")
+        print(f"{'═' * 50}")
+        for path in output_paths:
+            print(f"  {path}")
 
-    print(f"\n{'═' * 50}")
-    print(f"  Done in {mins}m {secs}s — {len(output_paths)} clip(s) ready")
-    print(f"{'═' * 50}")
-    for path in output_paths:
-        print(f"  {path}")
-
-    return output_paths
+        return output_paths
+    finally:
+        # Source downloads are large. Delete them after success AND after a
+        # transcription/analysis/clipping failure so retries do not fill /data.
+        cleanup_source_download(video_path)
 
 
 def _is_git_work_tree(start: Path) -> bool:
@@ -338,7 +350,7 @@ def _schedule_clips(
     import json
     import re
 
-    from scheduler_queue import DAILY_CAP, allocate_slots, normalize_channel
+    from scheduler_queue import allocate_slots, daily_cap_yt, normalize_channel
 
     channel = normalize_channel(channel)
 
@@ -427,7 +439,7 @@ def _schedule_clips(
         print(f"  Warning: could not write schedule — {exc}")
         return
 
-    print(f"  {len(newly_scheduled)} clip(s) queued (max {DAILY_CAP}/day/channel, batch: {batch_id}):")
+    print(f"  {len(newly_scheduled)} clip(s) queued (max {daily_cap_yt()}/day/channel, batch: {batch_id}):")
     for filename, at, idx in sorted(newly_scheduled, key=lambda x: x[2]):
         local_at = at.astimezone()
         print(f"  Clip {idx:02d}: {local_at.strftime('%b %d %I:%M %p')}")

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 
 from json_io import atomic_write_json
@@ -56,13 +57,66 @@ def _transcribe_whisperx(video_path: str, model_size: str) -> dict:
     return result
 
 
+def _av_open_kwargs() -> dict:
+    """PyAV 19 dropped metadata_errors; older releases need it to ignore bad tags."""
+    try:
+        import av
+    except ImportError:
+        return {}
+    try:
+        major = int(str(getattr(av, "__version__", "0")).split(".")[0])
+    except ValueError:
+        major = 0
+    if major and major < 19:
+        return {"metadata_errors": "ignore"}
+    return {}
+
+
+def _decode_audio_ffmpeg(video_path: str, sampling_rate: int = 16000):
+    """Decode mono 16 kHz float32 audio with FFmpeg, bypassing PyAV."""
+    import numpy as np
+
+    cmd = [
+        _ffmpeg, "-nostdin", "-threads", "0",
+        "-i", video_path,
+        "-f", "s16le", "-ac", "1", "-acodec", "pcm_s16le",
+        "-ar", str(sampling_rate),
+        "-",
+    ]
+    proc = subprocess.run(cmd, capture_output=True)
+    if proc.returncode != 0 or not proc.stdout:
+        err = (proc.stderr or b"").decode("utf-8", "replace")[-800:]
+        raise RuntimeError(f"FFmpeg audio decode failed for {video_path}:\n{err}")
+    return np.frombuffer(proc.stdout, np.int16).astype(np.float32) / 32768.0
+
+
+def _load_audio_for_whisper(video_path: str):
+    """
+    Prefer faster-whisper's PyAV decoder. Fall back to FFmpeg when av.open()
+    rejects metadata_errors (PyAV 19+) or decode otherwise fails.
+    Returning a numpy array skips faster-whisper's own decode_audio() call.
+    """
+    try:
+        import av
+        from faster_whisper.audio import decode_audio
+
+        open_kwargs = _av_open_kwargs()
+        with av.open(video_path, mode="r", **open_kwargs):
+            pass
+        return decode_audio(video_path)
+    except Exception as exc:
+        print(f"  PyAV decode unavailable ({exc}); falling back to FFmpeg audio decode")
+        return _decode_audio_ffmpeg(video_path)
+
+
 def _transcribe_faster_whisper(video_path: str, model_size: str) -> dict:
     from faster_whisper import WhisperModel
 
     compute_type = os.environ.get("WHISPER_COMPUTE_TYPE", "int8")
     print(f"Using faster-whisper  |  device: cpu  |  model: {model_size}  |  compute: {compute_type}")
     model = WhisperModel(model_size, device="cpu", compute_type=compute_type)
-    segments, info = model.transcribe(video_path, word_timestamps=True, vad_filter=True)
+    audio = _load_audio_for_whisper(video_path)
+    segments, info = model.transcribe(audio, word_timestamps=True, vad_filter=True)
 
     out_segments = []
     for seg in segments:

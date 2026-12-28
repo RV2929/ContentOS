@@ -28,6 +28,8 @@ const {
   CHANNEL_CLIP_FOLDERS,
   DEFAULT_YOUTUBE_ACCOUNTS,
   LEGACY_FALLBACK_ACCOUNT_ID,
+  dailyYoutubeCap,
+  dailyInstagramCap,
 } = require('./lib/schedulerLogic');
 
 function loadDotEnv() {
@@ -1484,8 +1486,8 @@ async function runScheduler() {
   const schedule = loadSchedule();
   const now = new Date();
 
-  const DAILY_CAP_YT = 10;  // YouTube uploads per channel per day (144-min spacing)
-  const DAILY_CAP_IG = 20;  // Instagram/Buffer posts per channel per day (72-min spacing)
+  const DAILY_CAP_YT = dailyYoutubeCap();  // YouTube uploads per channel per day (default 20)
+  const DAILY_CAP_IG = dailyInstagramCap();  // Instagram/Buffer posts per channel per day (default 20)
   // Count clips already started uploading or done today per channel (UTC date),
   // so overdue/backlogged clips respect the same cap as freshly scheduled ones.
   const todayStr = now.toISOString().slice(0, 10); // YYYY-MM-DD UTC

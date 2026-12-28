@@ -48,7 +48,8 @@ cd dashboard && npm start
 | `BGUTIL_POT_URL` | Optional bgutil HTTP provider URL. The plugin stays disabled unless this or `YT_POT_PROVIDER_URL` is set |
 | `YT_POT_PROVIDER_URL` | Alias for `BGUTIL_POT_URL` |
 | `YT_PLAYER_CLIENT` | Optional comma-separated yt-dlp YouTube player clients |
-| `DELETE_SOURCE_AFTER_CLIP` | `1` (default) deletes the source download after clips render |
+| `DELETE_SOURCE_AFTER_CLIP` | `1` (default) deletes the source download after clipping, including failed transcription/analysis/clipping runs |
+| `YT_DAILY_CAP` / `DAILY_UPLOAD_CAP` | YouTube uploads per channel per day. Default `20` |
 | `DELETE_CLIPS_AFTER_UPLOAD` | `1` (default) deletes a clip `.mp4` after every enabled platform succeeds |
 | `CLEANUP_HOLD_MS` | Extra delay before clip deletion. Default `0` |
 | `TRANSCRIBER` | `faster-whisper` or `whisperx` |
@@ -70,7 +71,7 @@ Do **not** treat this README as a production deploy. Use it when you are ready t
 3. Set the env vars above. Railway provides `RAILWAY_PUBLIC_DOMAIN`; `start.sh` turns that into `VIDEO_BASE_URL=https://<domain>` so Instagram can fetch clips with no tunnel.
 4. Put YouTube tokens and Instagram credentials in Railway variables, not in git.
 
-The volume keeps clips, downloads, and schedule state across deploys. Source videos are deleted after clipping, and rendered clips are deleted after successful uploads, so disk usage stays small.
+The volume keeps clips, downloads, and schedule state across deploys. Source videos are deleted after clipping and also after a failed transcription, analysis, or clipping run, and rendered clips are deleted after successful uploads, so disk usage stays small.
 
 ## Instagram Reels
 
