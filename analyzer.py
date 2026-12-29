@@ -6,6 +6,7 @@ Reads a .transcript.json file and returns a list of {start, end, reason} dicts.
 import sys
 import os
 import json
+import re
 import time
 import anthropic
 from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
@@ -50,13 +51,92 @@ def _excerpt_for_range(transcript: dict, start: float, end: float) -> str:
     return " ".join(lines)
 
 
-CLIPS_MIN_COUNT = 3
-CLIPS_MAX_COUNT = 10
+DEFAULT_CLIPS_MIN_COUNT = 3
+DEFAULT_CLIPS_MAX_COUNT = 20
+DEFAULT_CLIPS_PER_HOUR = 10
+DEFAULT_CLIP_GAP_SECONDS = 12.0
+
+
+def _positive_number_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def clip_limits_for_duration(duration_s: float) -> tuple[int, int]:
+    """
+    Scale the clip ceiling with episode length.
+
+    The minimum stays a quality floor, not a quota: Claude may still return
+    fewer clips when the episode does not contain enough strong moments.
+    """
+    min_count = int(_positive_number_env("CLIPS_MIN_COUNT", DEFAULT_CLIPS_MIN_COUNT))
+    max_count = int(_positive_number_env("CLIPS_MAX_COUNT", DEFAULT_CLIPS_MAX_COUNT))
+    per_hour = _positive_number_env("CLIPS_PER_HOUR", DEFAULT_CLIPS_PER_HOUR)
+    if max_count < min_count:
+        max_count = min_count
+    hours = max(float(duration_s) / 3600.0, 1.0 / 6.0)
+    scaled = int(round(hours * per_hour))
+    ceiling = max(min_count, min(max_count, max(scaled, min_count)))
+    return min_count, ceiling
+
+
+def _normalise_title(title: str) -> str:
+    return re.sub(r"[^A-Z0-9]+", "", (title or "").upper())
+
+
+def select_distinct_clips(clips: list[dict], max_count: int, gap_s: float | None = None) -> list[dict]:
+    """Drop overlapping, too-close, or duplicate-title clips, then cap the list."""
+    gap = DEFAULT_CLIP_GAP_SECONDS if gap_s is None else float(gap_s)
+    ranked = sorted(clips, key=lambda c: (float(c.get("start", 0.0)), float(c.get("end", 0.0))))
+    kept: list[dict] = []
+    seen_titles: set[str] = set()
+    for clip in ranked:
+        start = float(clip.get("start", 0.0))
+        end = float(clip.get("end", 0.0))
+        title_key = _normalise_title(clip.get("title", ""))
+        if title_key and title_key in seen_titles:
+            print(f"  Skipping clip {start:.1f}–{end:.1f}s (duplicate title)")
+            continue
+        conflict = False
+        for prev in kept:
+            prev_start = float(prev["start"])
+            prev_end = float(prev["end"])
+            overlaps = start < prev_end and end > prev_start
+            too_close = start < prev_end + gap and end > prev_start - gap
+            if overlaps or too_close:
+                conflict = True
+                break
+        if conflict:
+            print(f"  Skipping clip {start:.1f}–{end:.1f}s (overlaps or sits too close to another clip)")
+            continue
+        kept.append(clip)
+        if title_key:
+            seen_titles.add(title_key)
+    if len(kept) <= max_count:
+        return kept
+    if max_count == 1:
+        return kept[:1]
+    # Keep coverage across the episode instead of only the earliest moments.
+    picked = []
+    last_index = len(kept) - 1
+    for i in range(max_count):
+        idx = round(i * last_index / (max_count - 1))
+        clip = kept[idx]
+        if clip not in picked:
+            picked.append(clip)
+    return picked
+
 
 def find_viral_clips(transcript_path: str) -> list[dict]:
     """
     Send the transcript to Claude and get back viral clip candidates.
-    Claude decides how many clips to return (between CLIPS_MIN_COUNT and CLIPS_MAX_COUNT),
+    Claude decides how many clips to return, scaled to episode length,
     only including moments that genuinely have viral potential.
 
     Returns a list of dicts:
@@ -67,6 +147,8 @@ def find_viral_clips(transcript_path: str) -> list[dict]:
 
     transcript_text = _build_transcript_text(transcript)
     total_dur = _total_duration(transcript)
+    min_count, max_count = clip_limits_for_duration(total_dur)
+    print(f"Clip ceiling for {total_dur:.0f}s episode: {min_count}–{max_count} (quality over quota)")
 
     if not transcript_text.strip():
         print("⚠ Transcript appears empty — no clips to find.")
@@ -103,7 +185,8 @@ Rules:
 - Each clip must be {CLIPS_MIN_DURATION}–{CLIPS_MAX_DURATION} seconds long.
 - Timestamps must be within 0 – {total_dur:.1f}s.
 - Do NOT overlap clips.
-- Return between {CLIPS_MIN_COUNT} and {CLIPS_MAX_COUNT} clips. Only include a clip if it genuinely clears the bar above — do not pad to hit the minimum if the content isn't there.
+- Return between {min_count} and {max_count} clips when the episode actually contains that many strong moments. Only include a clip if it genuinely clears the bar above — do not pad to hit the minimum or the maximum.
+- Longer episodes may support more clips, but every clip must still be a distinct moment. Do not split one story into near-duplicate clips.
 - Be selective: a shorter list of strong clips is better than a longer list of weak ones.
 - The title must be literally true and directly grounded in what is actually said or shown within this specific clip's transcript. Do not invent metaphors, comparisons, analogies, or claims that were not actually made. Punchy, bold, ALL-CAPS framing is encouraged — misrepresenting what happens in the clip is not, even if it would get more clicks. This applies to every platform the clip is posted to (YouTube, Instagram, TikTok) and matters for policy compliance, not just tone.
   Example — a clip where someone describes a stressful 14-hour flight delay:
@@ -116,7 +199,7 @@ Format:
   {{
     "start": <float seconds>,
     "end": <float seconds>,
-    "title": "<punchy hook title, 5 words max, ALL CAPS, no emojis, must accurately reflect the clip's actual content — see rules above>",
+    "title": "<punchy hook title, 5 words max, ALL CAPS, optional single trailing emoji that matches the moment, must accurately reflect the clip's actual content — see rules above>",
     "reason": "<one sentence: what makes this moment viral>"
   }},
   ...
@@ -129,7 +212,7 @@ Format:
                 custom_id="viral-clips",
                 params=MessageCreateParamsNonStreaming(
                     model="claude-sonnet-5",
-                    max_tokens=16000,
+                    max_tokens=20000,
                     thinking={"type": "adaptive"},
                     system=system_prompt,
                     messages=[{"role": "user", "content": user_prompt}],
@@ -207,12 +290,10 @@ Format:
             continue
         valid.append({"start": round(s, 2), "end": round(e, 2), "title": title, "reason": reason})
 
-    # Hard cap at CLIPS_MAX_COUNT
-    if len(valid) > CLIPS_MAX_COUNT:
-        print(f"  Capping at {CLIPS_MAX_COUNT} clips (Claude returned {len(valid)})")
-        valid = valid[:CLIPS_MAX_COUNT]
-
-    return valid
+    distinct = select_distinct_clips(valid, max_count)
+    if len(distinct) < len(valid):
+        print(f"  Kept {len(distinct)} distinct clip(s) from {len(valid)} candidate(s)")
+    return distinct
 
 
 

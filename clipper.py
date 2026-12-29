@@ -133,6 +133,99 @@ def _split_emoji_suffix(text: str) -> tuple[str, str]:
     return s[:i].rstrip(), s[i:].strip()
 
 
+def _first_emoji(text: str) -> str:
+    _, suffix = _split_emoji_suffix(text or "")
+    for ch in suffix:
+        if ord(ch) > 127:
+            return ch
+    return ""
+
+
+def resolve_emoji_font_path() -> str:
+    candidates = [
+        os.environ.get("EMOJI_FONT_PATH", "").strip(),
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/truetype/noto-color-emoji/NotoColorEmoji.ttf",
+        "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return ""
+
+
+def render_emoji_png(emoji: str, out_path: str, pixel_size: int = 96) -> str | None:
+    """
+    Render one emoji to a PNG with Noto Color Emoji.
+
+    libass on Linux does not reliably paint colour emoji glyphs, so overlays
+    are rasterised with Pillow and composited by FFmpeg. Noto Color Emoji is a
+    bitmap font and only loads at 109px; the result is resized afterwards.
+    """
+    if not emoji:
+        return None
+    font_path = resolve_emoji_font_path()
+    if not font_path:
+        print("  ⚠ No emoji font found — skipping emoji overlay")
+        return None
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        print("  ⚠ Pillow is not installed — skipping emoji overlay")
+        return None
+
+    try:
+        font = ImageFont.truetype(font_path, 109)
+        canvas = Image.new("RGBA", (160, 160), (0, 0, 0, 0))
+        ImageDraw.Draw(canvas).text((8, 8), emoji, font=font, embedded_color=True)
+        bbox = canvas.getbbox()
+        if not bbox:
+            return None
+        cropped = canvas.crop(bbox)
+        cropped.thumbnail((pixel_size, pixel_size), Image.Resampling.LANCZOS)
+        cropped.save(out_path)
+        return out_path
+    except Exception as exc:
+        print(f"  ⚠ Could not render emoji overlay ({exc})")
+        return None
+
+
+def _title_keywords(title: str) -> set[str]:
+    text, _ = _split_emoji_suffix(title or "")
+    words = re.findall(r"[A-Za-z0-9']+", text.upper())
+    return {w for w in words if len(w) >= 4}
+
+
+def keyword_highlight_windows(
+    words: list[dict],
+    title: str,
+    clip_start: float,
+    clip_end: float,
+) -> list[tuple[float, float]]:
+    """Clip-relative windows where the highlighted caption word is a hook keyword."""
+    keywords = _title_keywords(title)
+    if not keywords:
+        return []
+    windows = []
+    clip_dur = clip_end - clip_start
+    for word in words:
+        token = re.sub(r"[^A-Za-z0-9']+", "", (word.get("word") or "").upper())
+        if token not in keywords:
+            continue
+        start = max(0.0, float(word.get("start", 0.0)) - clip_start)
+        end = min(clip_dur, float(word.get("end", 0.0)) - clip_start)
+        if end > start:
+            windows.append((start, end))
+    return windows
+
+
+def _overlay_enable(windows: list[tuple[float, float]]) -> str:
+    if not windows:
+        return "0"
+    parts = [f"between(t,{start:.3f},{end:.3f})" for start, end in windows]
+    return "+".join(parts)
+
+
 def _build_ass(
     words: list[dict],
     title: str,
@@ -411,6 +504,7 @@ def cut_and_crop(
     output_path: str,
     ass_path: str | None = None,
     face_x: float = 0.5,
+    emoji_overlays: list[dict] | None = None,
 ) -> str:
     """
     Cut [start, end] from video_path, center-crop to 9:16, save to output_path.
@@ -453,6 +547,25 @@ def cut_and_crop(
         v_map = "[wm]"
 
     sfx = os.path.exists(_WHOOSH_PATH) and os.path.exists(_IMPACT_PATH)
+    extra_inputs: list[str] = []
+    next_input = 3 if sfx else 1
+    current_label = v_map.strip("[]")
+    for overlay in emoji_overlays or []:
+        png = overlay.get("path")
+        if not png or not os.path.isfile(png):
+            continue
+        extra_inputs.extend(["-i", png])
+        out_label = f"em{next_input}"
+        enable = overlay.get("enable") or "1"
+        video_fc += (
+            f";[{current_label}][{next_input}:v]overlay="
+            f"{int(overlay.get('x', 0))}:{int(overlay.get('y', 0))}:"
+            f"enable='{enable}'[{out_label}]"
+        )
+        current_label = out_label
+        next_input += 1
+    v_map = f"[{current_label}]"
+
     if sfx:
         # Mix whoosh (t=0) and impact (t=80ms) at subtle levels under the voice.
         # normalize=0: direct sum so the main audio stays at full volume.
@@ -466,6 +579,7 @@ def cut_and_crop(
             "-ss", str(start), "-i", video_path,
             "-i", _WHOOSH_PATH,
             "-i", _IMPACT_PATH,
+            *extra_inputs,
             "-t", str(duration),
             "-filter_complex", video_fc + ";" + audio_fc,
             "-map", v_map,
@@ -482,6 +596,7 @@ def cut_and_crop(
         cmd = [
             FFMPEG, "-y",
             "-ss", str(start), "-i", video_path,
+            *extra_inputs,
             "-t", str(duration),
             "-filter_complex", video_fc,
             "-map", v_map,
@@ -716,6 +831,38 @@ def process_clips(
             with os.fdopen(fd, "w", encoding="utf-8") as af:
                 af.write(ass_content)
 
+        emoji_overlays = []
+        emoji_pngs = []
+        emoji = _first_emoji(title)
+        if emoji:
+            fd, hook_png = tempfile.mkstemp(suffix=".png", prefix=f"contentos_emoji{i:02d}_")
+            os.close(fd)
+            if render_emoji_png(emoji, hook_png, pixel_size=84):
+                emoji_pngs.append(hook_png)
+                hook_end = min(end - start, HOOK_TITLE_SECONDS)
+                emoji_overlays.append({
+                    "path": hook_png,
+                    "x": 860,
+                    "y": 430,
+                    "enable": f"lt(t,{hook_end:.3f})",
+                })
+                keyword_windows = [] if clip_skip else keyword_highlight_windows(
+                    transcript_words, title, start, end,
+                )
+                if keyword_windows:
+                    fd, key_png = tempfile.mkstemp(suffix=".png", prefix=f"contentos_keymoji{i:02d}_")
+                    os.close(fd)
+                    if render_emoji_png(emoji, key_png, pixel_size=56):
+                        emoji_pngs.append(key_png)
+                        emoji_overlays.append({
+                            "path": key_png,
+                            "x": 980,
+                            "y": 1680,
+                            "enable": _overlay_enable(keyword_windows),
+                        })
+            elif os.path.exists(hook_png):
+                os.unlink(hook_png)
+
         # TikTok clips optionally get a spoken-commentary intro prepended (see
         # commentary.py) — gated to this clip_label so YouTube/Instagram clips
         # are unaffected. Cut the main clip to a temp path first so the intro
@@ -734,7 +881,10 @@ def process_clips(
             os.close(fd)
 
         try:
-            cut_and_crop(video_path, start, end, raw_path, ass_path=ass_path, face_x=face_x)
+            cut_and_crop(
+                video_path, start, end, raw_path, ass_path=ass_path, face_x=face_x,
+                emoji_overlays=emoji_overlays,
+            )
             _generate_thumbnail(raw_path, name_hint=filename)
 
             if add_intro:
@@ -758,6 +908,9 @@ def process_clips(
         finally:
             if ass_path and os.path.exists(ass_path):
                 os.unlink(ass_path)
+            for png in emoji_pngs:
+                if png and os.path.exists(png):
+                    os.unlink(png)
             if intro_path and os.path.exists(intro_path):
                 os.unlink(intro_path)
             if add_intro and os.path.exists(raw_path) and raw_path != out_path:
