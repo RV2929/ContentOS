@@ -460,8 +460,8 @@ def _usage() -> None:
     print("Example:")
     print("  python contentos.py 'https://youtu.be/dQw4w9WgXcQ' --model small")
     print()
-    print("Claude automatically decides how many clips to extract (3–10),")
-    print("only pulling moments that genuinely have viral potential.")
+    print("Claude picks high-quality clips scaled to episode length")
+    print("(CLIPS_PER_HOUR / CLIPS_MAX_COUNT), without padding weak moments.")
     print()
     print("Requires: ANTHROPIC_API_KEY environment variable")
 

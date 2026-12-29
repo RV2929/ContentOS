@@ -7,6 +7,8 @@ const execAsync = promisify(exec);
 const { google } = require('googleapis');
 const { loadJSON, saveJSON } = require('./lib/jsonStore');
 const { extractVideoId, findDuplicateQueueItem } = require('./lib/queueGuard');
+const { formatProcessExit } = require('./lib/processExit');
+const { pickNextQueuedItem, shouldRetryQueueItem } = require('./lib/queuePick');
 const { hasGitMetadata } = require('./lib/gitSync');
 const {
   CONTENTOS_DIR,
@@ -295,17 +297,19 @@ app.delete('/api/queue/:id', (req, res) => {
 // ── Queue processor ───────────────────────────────────────────────────────────
 
 let queueBusy = false;
+let lastQueueChannel = null;
 
 async function processQueue() {
   if (queueBusy) return;
   const q = loadQueue();
-  const next = q.queue.find(i => i.status === 'queued');
+  const next = pickNextQueuedItem(q.queue, lastQueueChannel);
   if (!next) return;
 
   queueBusy = true;
   const { id, url } = next;
   const channel = normalizeChannel(next.channel);
   const skipCaptions = !!next.skipCaptions;
+  lastQueueChannel = channel;
   console.log(`[queue] Starting: ${url} (channel: ${channel})`);
 
   try {
@@ -333,9 +337,14 @@ async function processQueue() {
       });
 
       proc.stderr.on('data', chunk => { stderr += chunk.toString(); process.stderr.write(chunk); });
-      proc.on('close', code => {
+      proc.on('close', (code, signal) => {
         if (code === 0) resolve();
-        else reject(new Error(stderr.slice(-400) || `exited ${code}`));
+        else {
+          const err = new Error(formatProcessExit(code, signal, stderr));
+          err.exitCode = code;
+          err.exitSignal = signal || null;
+          reject(err);
+        }
       });
     });
 
@@ -350,10 +359,24 @@ async function processQueue() {
     console.log(`[queue] Done: ${url} → ${newFiles.length} clip(s) scheduled`);
 
   } catch (err) {
-    console.error('[queue] Failed:', err.message);
-    updateQueueItem(id, { status: 'failed', completedAt: new Date().toISOString(), error: err.message.slice(0, 300) });
-    writeQueueData();
-    scheduleSyncToGitHub('queue: failed');
+    const current = loadQueue().queue.find(i => i.id === id) || next;
+    if (shouldRetryQueueItem(current, err.exitCode, err.exitSignal, err.message)) {
+      console.warn(`[queue] Retrying once after: ${err.message}`);
+      updateQueueItem(id, {
+        status: 'queued',
+        retryCount: (current.retryCount || 0) + 1,
+        startedAt: null,
+        completedAt: null,
+        error: err.message.slice(0, 300),
+      });
+      writeQueueData();
+      scheduleSyncToGitHub('queue: retrying after process kill');
+    } else {
+      console.error('[queue] Failed:', err.message);
+      updateQueueItem(id, { status: 'failed', completedAt: new Date().toISOString(), error: err.message.slice(0, 300) });
+      writeQueueData();
+      scheduleSyncToGitHub('queue: failed');
+    }
   } finally {
     queueBusy = false;
     setTimeout(processQueue, 2000); // pick up next item if any

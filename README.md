@@ -6,7 +6,7 @@ ContentOS turns a YouTube URL into vertical clips, schedules them, and posts to 
 
 1. Queue a URL (`POST /api/queue`)
 2. Download with `yt-dlp`
-3. Transcribe on CPU (`faster-whisper` by default, WhisperX if installed)
+3. Transcribe on CPU (`faster-whisper` by default, WhisperX if installed). Episodes longer than `TRANSCRIBE_CHUNK_SECONDS` (default 12 minutes) are decoded and transcribed in overlapping chunks so 2–3 hour podcasts stay within Railway memory.
 4. Pick viral moments with Claude
 5. Cut 9:16 clips, burn captions, write titles
 6. Scheduler uploads due clips to YouTube and publishes Instagram Reels through Meta's Graph API
@@ -54,6 +54,9 @@ cd dashboard && npm start
 | `CLEANUP_HOLD_MS` | Extra delay before clip deletion. Default `0` |
 | `TRANSCRIBER` | `faster-whisper` or `whisperx` |
 | `WHISPER_COMPUTE_TYPE` | e.g. `int8` on CPU |
+| `TRANSCRIBE_CHUNK_SECONDS` | Chunk length for long transcriptions. Default `720` |
+| `TRANSCRIBE_CHUNK_OVERLAP` | Overlap between transcription chunks. Default `8` |
+| `CLIPS_MIN_COUNT` / `CLIPS_MAX_COUNT` / `CLIPS_PER_HOUR` | Clip ceiling scales with episode length. Defaults `3` / `20` / `10`. Weak clips are not added to fill a quota |
 | `FONT_PATH` / `FONTS_DIR` / `FONT_NAME` | Override caption/watermark fonts |
 | `HOOK_TITLE_SECONDS` | How long the top hook title stays on screen. Default `3` |
 | `GITHUB_TOKEN` | Vercel dashboard token for reading a private GitHub repo |
@@ -89,9 +92,11 @@ Instagram posting is independent of YouTube. A failed or in-flight YouTube uploa
 
 `POST /api/queue` with `{ "url", "channel", "skipCaptions" }` rejects duplicate YouTube IDs that are already queued or processed. Failed items can be submitted again.
 
+The worker still runs one job at a time. When several channels are waiting, it rotates Clipperz29 → MindDecoded29 → Founders29x so a long podcast does not starve the other channels. If a job is killed by a signal (`exited null (signal SIGKILL)` and similar), the queue records the signal and retries that item once.
+
 ## Captions
 
-Word captions sit in the lower blurred 9:16 band so they do not collide with subtitles already burned into the source. Pass `skipCaptions: true` (or `--skip-captions`) to burn only the short hook title. The hook title is shown for the first ~3 seconds.
+Word captions sit in the lower blurred 9:16 band so they do not collide with subtitles already burned into the source. Pass `skipCaptions: true` (or `--skip-captions`) to burn only the short hook title. The hook title is shown for the first ~3 seconds. A single trailing emoji on the hook is rasterised with Noto Color Emoji and overlaid by FFmpeg, because libass does not reliably paint colour emoji on Linux. The same emoji can appear beside the caption band while a highlighted keyword from the hook is spoken.
 
 ## YouTube downloads on cloud IPs
 
