@@ -178,4 +178,15 @@ describe('clip cleanup', () => {
     assert.equal(shouldDeleteClip({ status: 'done', channel: 'minddecoded' }), true);
     assert.equal(shouldDeleteClip({ status: 'done', channel: 'founders' }), true);
   });
+
+  it('deletes YouTube-posted podcast clips when Instagram is not connected', () => {
+    assert.equal(shouldDeleteClip(
+      { status: 'done', channel: 'podcast', bufferStatus: 'pending' },
+      { instagramEnabled: false },
+    ), true);
+    assert.equal(shouldDeleteClip(
+      { status: 'pending', channel: 'podcast' },
+      { instagramEnabled: false },
+    ), false);
+  });
 });

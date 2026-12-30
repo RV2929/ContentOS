@@ -49,6 +49,18 @@ WATERMARK_TEXT = "@Clipperz29"
 WATERMARK_FONT = resolve_font_path()
 ASS_FONT_NAME = resolve_font_name()
 HOOK_TITLE_SECONDS = float(os.environ.get("HOOK_TITLE_SECONDS", "3"))
+# CRF 26 keeps 1080x1920 Shorts looking clean while shrinking files enough
+# for a 5 GB volume that also holds a posting backlog.
+CLIP_CRF = os.environ.get("CLIP_CRF", "26").strip() or "26"
+CLIP_AUDIO_BITRATE = os.environ.get("CLIP_AUDIO_BITRATE", "128k").strip() or "128k"
+
+
+def _video_encode_args() -> list[str]:
+    return ["-c:v", "libx264", "-preset", "fast", "-crf", CLIP_CRF]
+
+
+def _audio_encode_args() -> list[str]:
+    return ["-c:a", "aac", "-b:a", CLIP_AUDIO_BITRATE]
 
 
 def _watermark_filter(in_label: str, out_label: str) -> str:
@@ -584,11 +596,8 @@ def cut_and_crop(
             "-filter_complex", video_fc + ";" + audio_fc,
             "-map", v_map,
             "-map", "[aout]",
-            "-c:v", "libx264",
-            "-preset", "fast",
-            "-crf", "23",
-            "-c:a", "aac",
-            "-b:a", "128k",
+            *_video_encode_args(),
+            *_audio_encode_args(),
             "-movflags", "+faststart",
             output_path,
         ]
@@ -601,11 +610,8 @@ def cut_and_crop(
             "-filter_complex", video_fc,
             "-map", v_map,
             "-map", "0:a",
-            "-c:v", "libx264",
-            "-preset", "fast",
-            "-crf", "23",
-            "-c:a", "aac",
-            "-b:a", "128k",
+            *_video_encode_args(),
+            *_audio_encode_args(),
             "-movflags", "+faststart",
             output_path,
         ]
@@ -681,12 +687,9 @@ def _build_intro_clip(
                 "-filter_complex", video_fc,
                 "-map", "[vout]",
                 "-map", "1:a",
-                "-c:v", "libx264",
-                "-preset", "fast",
-                "-crf", "23",
+                *_video_encode_args(),
                 "-pix_fmt", "yuv420p",
-                "-c:a", "aac",
-                "-b:a", "128k",
+                *_audio_encode_args(),
                 "-ar", "44100",
                 "-ac", "2",
                 "-movflags", "+faststart",
@@ -727,8 +730,8 @@ def _concat_intro_and_clip(intro_path: str, clip_path: str, output_path: str) ->
             "-i", intro_path, "-i", clip_path,
             "-filter_complex", "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]",
             "-map", "[v]", "-map", "[a]",
-            "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-            "-c:a", "aac", "-b:a", "128k",
+            *_video_encode_args(),
+            *_audio_encode_args(),
             "-movflags", "+faststart",
             output_path,
         ]
@@ -802,6 +805,10 @@ def process_clips(
     out_dir = clips_dir_for(channel)
     os.makedirs(out_dir, exist_ok=True)
 
+    from disk_guard import ensure_free_space, render_headroom_bytes
+    clip_floor = int(os.environ.get("DISK_CLIP_MIN_FREE_BYTES", str(96 * 1024 * 1024)))
+    ensure_free_space(out_dir, max(clip_floor, min(render_headroom_bytes(), clip_floor * 2)), "render clips")
+
     video_stem = os.path.splitext(os.path.basename(video_path))[0]
     output_paths = []
 
@@ -816,6 +823,7 @@ def process_clips(
         out_path = os.path.join(out_dir, filename)
 
         dur = end - start
+        ensure_free_space(out_dir, clip_floor, "render the next clip")
         face_x = _detect_face_x(video_path, start, end)
         face_note = f"face @ {face_x:.0%}" if face_x != 0.5 else "centre crop"
         print(f"  [{i}/{len(clips)}] {start:.1f}s – {end:.1f}s ({dur:.1f}s) [{face_note}] → {filename}")
