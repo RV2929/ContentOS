@@ -50,15 +50,32 @@ def _delete_source_enabled() -> bool:
 
 
 def cleanup_source_download(video_path: str | None) -> None:
-    """Drop the downloaded source MP4 so failed retries do not fill /data."""
-    if not video_path or not _delete_source_enabled():
+    """Drop the downloaded source MP4 and leftover download artifacts."""
+    if not _delete_source_enabled():
         return
     try:
-        if os.path.isfile(video_path):
+        if video_path and os.path.isfile(video_path):
             os.unlink(video_path)
             print(f"  Deleted source download: {os.path.basename(video_path)}")
+        stem_base = os.path.splitext(video_path)[0] if video_path else None
+        if stem_base:
+            for extra in (
+                video_path + ".part" if video_path else None,
+                stem_base + ".transcript.json",
+                stem_base + ".transcript.partial.json",
+                stem_base + ".clips.json",
+            ):
+                if extra and os.path.isfile(extra):
+                    os.unlink(extra)
     except OSError as exc:
         print(f"  Warning: could not delete source download ({exc})")
+    try:
+        from downloader import cleanup_download_artifacts
+        leftovers = cleanup_download_artifacts()
+        for name in leftovers:
+            print(f"  Deleted leftover download: {name}")
+    except Exception as exc:
+        print(f"  Warning: could not sweep leftover downloads ({exc})")
 
 
 # ── Main pipeline ─────────────────────────────────────────────────────────────
@@ -130,6 +147,13 @@ def run(url: str, model_size: str = "base", channel: str = "podcast", skip_capti
             print(f"  {path}")
 
         return output_paths
+    except Exception as exc:
+        from disk_guard import STORAGE_PAUSE_EXIT_CODE, StoragePause, is_no_space_error
+        if isinstance(exc, StoragePause) or is_no_space_error(exc):
+            print(f"CONTENTOS_STORAGE_PAUSE: {exc}")
+            cleanup_source_download(video_path)
+            sys.exit(STORAGE_PAUSE_EXIT_CODE)
+        raise
     finally:
         # Source downloads are large. Delete them after success AND after a
         # transcription/analysis/clipping failure so retries do not fill /data.

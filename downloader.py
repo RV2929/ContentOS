@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 
+from disk_guard import StoragePause, ensure_free_space, is_no_space_error, required_bytes_for_download
 from paths import downloads_dir, ffmpeg_bin
 
 DOWNLOADS_DIR = str(downloads_dir())
@@ -95,6 +96,67 @@ def _ydl_opts(format_selector: str | None = None) -> dict:
     return opts
 
 
+def _estimate_download_bytes(url: str, opts: dict) -> int | None:
+    import yt_dlp
+
+    probe_opts = dict(opts)
+    probe_opts["skip_download"] = True
+    probe_opts["quiet"] = True
+    try:
+        with yt_dlp.YoutubeDL(probe_opts) as ydl:
+            info = ydl.extract_info(url, download=False) or {}
+    except Exception as exc:
+        print(f"[downloader] Could not estimate download size ({exc})")
+        return None
+
+    for key in ("filesize", "filesize_approx"):
+        value = info.get(key)
+        if isinstance(value, (int, float)) and value > 0:
+            return int(value)
+
+    total = 0
+    for fmt in info.get("requested_formats") or []:
+        size = fmt.get("filesize") or fmt.get("filesize_approx") or 0
+        if isinstance(size, (int, float)) and size > 0:
+            total += int(size)
+    if total > 0:
+        return total
+
+    duration = info.get("duration") or 0
+    tbr = info.get("tbr") or 0
+    if duration and tbr:
+        return int(float(duration) * float(tbr) * 1000 / 8)
+    return None
+
+
+def cleanup_download_artifacts(downloads_dir: str | None = None) -> list[str]:
+    """Remove leftover source, partial, and sidecar files from DOWNLOADS_DIR."""
+    target = downloads_dir or DOWNLOADS_DIR
+    deleted: list[str] = []
+    if not os.path.isdir(target):
+        return deleted
+    protected = ("cookie", "token", "credential", "schedule", "queue", "state", "config")
+    suffixes = (
+        ".mp4", ".m4a", ".webm", ".mkv", ".mov", ".part", ".ytdl", ".temp", ".wav",
+        ".transcript.json", ".transcript.partial.json", ".clips.json",
+    )
+    for name in os.listdir(target):
+        path = os.path.join(target, name)
+        if not os.path.isfile(path):
+            continue
+        lower = name.lower()
+        if any(token in lower for token in protected):
+            continue
+        if not (lower.endswith(suffixes) or ".f" in lower or lower.endswith(".part")):
+            continue
+        try:
+            os.unlink(path)
+            deleted.append(name)
+        except OSError as exc:
+            print(f"[downloader] Could not delete leftover {name}: {exc}")
+    return deleted
+
+
 def _download_with_opts(url: str, opts: dict) -> tuple[str, dict]:
     import yt_dlp
 
@@ -123,14 +185,34 @@ def download_video(url: str) -> tuple[str, dict]:
     os.makedirs(DOWNLOADS_DIR, exist_ok=True)
     _configure_ytdlp_plugins()
 
+    opts = _ydl_opts()
+    estimated = _estimate_download_bytes(url, opts)
+    needed = required_bytes_for_download(estimated)
     try:
-        return _download_with_opts(url, _ydl_opts())
+        ensure_free_space(DOWNLOADS_DIR, needed, "download a source video")
+    except StoragePause:
+        cleanup_download_artifacts()
+        raise
+
+    try:
+        return _download_with_opts(url, opts)
     except Exception as exc:
+        cleanup_download_artifacts()
+        if is_no_space_error(exc):
+            raise StoragePause(f"CONTENTOS_STORAGE_PAUSE: {exc}") from exc
         message = str(exc).lower()
         if "requested format is not available" not in message and "no video formats" not in message:
             raise
         print("[downloader] Primary format unavailable — retrying with bestvideo+bestaudio/best")
-        return _download_with_opts(url, _ydl_opts(FORMAT_FALLBACK))
+        fallback = _ydl_opts(FORMAT_FALLBACK)
+        try:
+            ensure_free_space(DOWNLOADS_DIR, required_bytes_for_download(estimated), "download a source video")
+            return _download_with_opts(url, fallback)
+        except Exception as fallback_exc:
+            cleanup_download_artifacts()
+            if is_no_space_error(fallback_exc):
+                raise StoragePause(f"CONTENTOS_STORAGE_PAUSE: {fallback_exc}") from fallback_exc
+            raise
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 import base64
 import io
 import os
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -67,6 +68,20 @@ class DownloaderOptsTests(unittest.TestCase):
             opts["extractor_args"]["youtubepot-bgutilhttp"]["base_url"],
             ["http://127.0.0.1:4416"],
         )
+
+    def test_cleanup_download_artifacts_removes_partials_not_cookies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            partial = os.path.join(tmp, "episode.mp4.part")
+            source = os.path.join(tmp, "episode.mp4")
+            cookies = os.path.join(tmp, "yt-cookies.txt")
+            for path, body in ((partial, b"partial"), (source, b"source"), (cookies, b"cookie")):
+                with open(path, "wb") as handle:
+                    handle.write(body)
+            deleted = downloader.cleanup_download_artifacts(tmp)
+            self.assertIn("episode.mp4.part", deleted)
+            self.assertIn("episode.mp4", deleted)
+            self.assertFalse(os.path.exists(partial))
+            self.assertTrue(os.path.exists(cookies))
 
     def test_plugins_disabled_without_pot_url(self):
         with patch.dict(os.environ, {}, clear=False):

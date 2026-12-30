@@ -48,10 +48,12 @@ cd dashboard && npm start
 | `BGUTIL_POT_URL` | Optional bgutil HTTP provider URL. The plugin stays disabled unless this or `YT_POT_PROVIDER_URL` is set |
 | `YT_POT_PROVIDER_URL` | Alias for `BGUTIL_POT_URL` |
 | `YT_PLAYER_CLIENT` | Optional comma-separated yt-dlp YouTube player clients |
-| `DELETE_SOURCE_AFTER_CLIP` | `1` (default) deletes the source download after clipping, including failed transcription/analysis/clipping runs |
+| `DELETE_SOURCE_AFTER_CLIP` | `1` (default) deletes the source download after clipping, including failed, partial, and interrupted downloads |
 | `YT_DAILY_CAP` / `DAILY_UPLOAD_CAP` | YouTube uploads per channel per day. Default `20` |
-| `DELETE_CLIPS_AFTER_UPLOAD` | `1` (default) deletes a clip `.mp4` after every enabled platform succeeds |
+| `DELETE_CLIPS_AFTER_UPLOAD` | `1` (default) deletes a clip `.mp4` after every enabled platform succeeds. Instagram is required only when `IG_USER_ID` and `IG_ACCESS_TOKEN` are set |
 | `CLEANUP_HOLD_MS` | Extra delay before clip deletion. Default `0` |
+| `DISK_MIN_FREE_BYTES` / `DISK_RESUME_FREE_BYTES` | Pause new downloads/rendering below the free-space floor (default 1.5 GiB) and resume after the higher watermark (default 1.75 GiB). Queued URLs stay queued |
+| `CLIP_CRF` | x264 CRF for vertical clips. Default `26` |
 | `TRANSCRIBER` | `faster-whisper` or `whisperx` |
 | `WHISPER_COMPUTE_TYPE` | e.g. `int8` on CPU |
 | `TRANSCRIBE_CHUNK_SECONDS` | Chunk length for long transcriptions. Default `720` |
@@ -74,7 +76,7 @@ Do **not** treat this README as a production deploy. Use it when you are ready t
 3. Set the env vars above. Railway provides `RAILWAY_PUBLIC_DOMAIN`; `start.sh` turns that into `VIDEO_BASE_URL=https://<domain>` so Instagram can fetch clips with no tunnel.
 4. Put YouTube tokens and Instagram credentials in Railway variables, not in git.
 
-The volume keeps clips, downloads, and schedule state across deploys. Source videos are deleted after clipping and also after a failed transcription, analysis, or clipping run, and rendered clips are deleted after successful uploads, so disk usage stays small.
+The volume keeps clips, downloads, and schedule state across deploys. Source videos and leftover partial downloads are deleted as soon as they are no longer needed, and rendered clips are deleted after successful uploads. If free space is low, the worker keeps the URL queue intact, pauses downloading/rendering, and resumes automatically after posting frees space. `/api/health` reports disk usage and whether processing is paused for storage. The process still starts when the volume is full so posting and cleanup can recover.
 
 ## Instagram Reels
 

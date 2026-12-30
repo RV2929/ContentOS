@@ -33,6 +33,17 @@ const {
   dailyYoutubeCap,
   dailyInstagramCap,
 } = require('./lib/schedulerLogic');
+const {
+  diskUsage,
+  shouldPauseForStorage,
+  isNoSpaceError,
+  isStoragePauseError,
+  healthDiskPayload,
+} = require('./lib/diskGuard');
+const {
+  sweepDownloads,
+  sweepStaleJsonTemps,
+} = require('./lib/mediaCleanup');
 
 function loadDotEnv() {
   const envPath = path.join(CONTENTOS_DIR, '.env');
@@ -133,6 +144,7 @@ const DELETE_CLIPS_AFTER_UPLOAD = !['0', 'false', 'no'].includes(String(process.
 const PERFORMANCE_LOG_FILE    = path.join(DATA_DIR, 'performance.log');
 const PERFORMANCE_JSONL_FILE  = path.join(DATA_DIR, 'performance.jsonl');
 const pausedAccounts = new Set();
+let diskCleanupRunning = false;
 
 // youtube (full scope) is required for both videos.insert and videos.update (cross-linking)
 const SCOPES = [
@@ -224,8 +236,36 @@ async function syncToGitHub(label) {
 }
 // ── URL Queue ─────────────────────────────────────────────────────────────────
 
-function loadQueue()    { return loadJSON(QUEUE_FILE, { queue: [] }); }
-function saveQueue(q)   { saveJSON(QUEUE_FILE, q); }
+const memoryStore = { queue: null, schedule: null };
+let pausedForStorage = false;
+let pauseReason = null;
+let storageRetryTimer = null;
+
+function persistOrRemember(kind, file, data) {
+  memoryStore[kind] = data;
+  try {
+    saveJSON(file, data);
+    memoryStore[kind] = null;
+    return true;
+  } catch (err) {
+    if (!isNoSpaceError(err)) throw err;
+    pausedForStorage = true;
+    pauseReason = 'low disk space';
+    console.error(`[disk] Could not persist ${path.basename(file)}: ${err.message}`);
+    return false;
+  }
+}
+
+function flushMemoryStore() {
+  if (memoryStore.queue) persistOrRemember('queue', QUEUE_FILE, memoryStore.queue);
+  if (memoryStore.schedule) persistOrRemember('schedule', SCHEDULE_FILE, memoryStore.schedule);
+}
+
+function loadQueue() {
+  if (memoryStore.queue) return memoryStore.queue;
+  return loadJSON(QUEUE_FILE, { queue: [] });
+}
+function saveQueue(q) { persistOrRemember('queue', QUEUE_FILE, q); }
 
 function updateQueueItem(id, updates) {
   const q = loadQueue();
@@ -243,7 +283,14 @@ function writeQueueData() {
 app.get('/api/queue', (req, res) => res.json(loadQueue()));
 
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, service: 'ContentOS', publicUrl: PUBLIC_URL });
+  const usage = diskUsage(DATA_DIR);
+  refreshStoragePause(usage);
+  res.json({
+    ok: true,
+    service: 'ContentOS',
+    publicUrl: PUBLIC_URL,
+    ...healthDiskPayload(usage, { pausedForStorage, pauseReason }),
+  });
 });
 
 // POST /api/queue — add a URL
@@ -301,6 +348,22 @@ let lastQueueChannel = null;
 
 async function processQueue() {
   if (queueBusy) return;
+  flushMemoryStore();
+  try { maybeRunDiskCleanup(); } catch (err) {
+    console.error(`[disk] Pre-queue cleanup failed: ${err.message}`);
+  }
+  if (!queueBusy) {
+    try {
+      const deleted = sweepDownloads(DOWNLOADS_DIR);
+      if (deleted.length) console.log(`[disk] Removed ${deleted.length} leftover download file(s)`);
+    } catch (err) {
+      console.error(`[disk] Download sweep failed: ${err.message}`);
+    }
+  }
+  if (refreshStoragePause()) {
+    scheduleStorageRetry();
+    return;
+  }
   const q = loadQueue();
   const next = pickNextQueuedItem(q.queue, lastQueueChannel);
   if (!next) return;
@@ -360,7 +423,20 @@ async function processQueue() {
 
   } catch (err) {
     const current = loadQueue().queue.find(i => i.id === id) || next;
-    if (shouldRetryQueueItem(current, err.exitCode, err.exitSignal, err.message)) {
+    if (isStoragePauseError(err)) {
+      console.warn(`[queue] Pausing after storage pressure: ${err.message}`);
+      updateQueueItem(id, {
+        status: 'queued',
+        startedAt: null,
+        completedAt: null,
+        error: null,
+      });
+      writeQueueData();
+      pausedForStorage = true;
+      pauseReason = 'low disk space';
+      try { sweepDownloads(DOWNLOADS_DIR); } catch (_) { /* best effort */ }
+      scheduleStorageRetry();
+    } else if (shouldRetryQueueItem(current, err.exitCode, err.exitSignal, err.message)) {
       console.warn(`[queue] Retrying once after: ${err.message}`);
       updateQueueItem(id, {
         status: 'queued',
@@ -379,7 +455,8 @@ async function processQueue() {
     }
   } finally {
     queueBusy = false;
-    setTimeout(processQueue, 2000); // pick up next item if any
+    if (pausedForStorage) scheduleStorageRetry();
+    else setTimeout(processQueue, 2000); // pick up next item if any
   }
 }
 
@@ -396,23 +473,100 @@ function markQueueBatchDone(batchId) {
   scheduleSyncToGitHub(`queue: done batch ${batchId}`);
 }
 
+function currentDiskUsage() {
+  return diskUsage(DATA_DIR);
+}
+
+function refreshStoragePause(usage = currentDiskUsage()) {
+  const nextPaused = shouldPauseForStorage(usage, { paused: pausedForStorage });
+  if (nextPaused && !pausedForStorage) {
+    pauseReason = `only ${usage.freeBytes} bytes free`;
+    console.warn(`[disk] Pausing downloads/rendering — ${pauseReason}`);
+  } else if (!nextPaused && pausedForStorage) {
+    console.log(`[disk] Resuming queue processing — ${usage.freeBytes} bytes free`);
+    pauseReason = null;
+  }
+  pausedForStorage = nextPaused;
+  return pausedForStorage;
+}
+
+function recoverStorageFailures() {
+  const q = loadQueue();
+  let changed = false;
+  for (const item of q.queue || []) {
+    if (item.status === 'failed' && isStoragePauseError({ message: item.error || '' })) {
+      item.status = 'queued';
+      item.startedAt = null;
+      item.completedAt = null;
+      item.error = null;
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveQueue(q);
+    console.log('[queue] Re-queued items that failed because the disk was full');
+  }
+}
+
+function runStartupDiskRecovery() {
+  try { sweepStaleJsonTemps(DATA_DIR); } catch (err) {
+    console.error(`[disk] Temp JSON sweep failed: ${err.message}`);
+  }
+  try {
+    const deleted = sweepDownloads(DOWNLOADS_DIR);
+    if (deleted.length) console.log(`[disk] Removed ${deleted.length} leftover download file(s) at startup`);
+  } catch (err) {
+    console.error(`[disk] Download sweep failed: ${err.message}`);
+  }
+  try { maybeRunDiskCleanup(); } catch (err) {
+    console.error(`[disk] Posted-clip cleanup failed: ${err.message}`);
+  }
+  refreshStoragePause();
+}
+
+function scheduleStorageRetry() {
+  if (storageRetryTimer) return;
+  storageRetryTimer = setTimeout(() => {
+    storageRetryTimer = null;
+    flushMemoryStore();
+    try { maybeRunDiskCleanup(); } catch (err) {
+      console.error(`[disk] Cleanup during pause failed: ${err.message}`);
+    }
+    refreshStoragePause();
+    processQueue();
+  }, 30000);
+}
+
+// Recover leftover downloads and posted clips before any JSON write so a full
+// disk can still boot far enough to listen and resume posting.
+runStartupDiskRecovery();
+
 // Reset any items stuck mid-processing (e.g. after server restart)
 (function recoverStuckItems() {
-  const q = loadQueue();
-  const stuck = ['downloading', 'transcribing', 'generating_clips'];
-  let changed = false;
-  for (const item of q.queue) {
-    if (stuck.includes(item.status)) { item.status = 'queued'; item.startedAt = null; changed = true; }
+  try {
+    const q = loadQueue();
+    const stuck = ['downloading', 'transcribing', 'generating_clips'];
+    let changed = false;
+    for (const item of q.queue) {
+      if (stuck.includes(item.status)) { item.status = 'queued'; item.startedAt = null; changed = true; }
+    }
+    if (changed) { saveQueue(q); console.log('[queue] Reset stuck items to queued'); }
+    recoverStorageFailures();
+  } catch (err) {
+    console.error(`[queue] Startup recovery skipped: ${err.message}`);
   }
-  if (changed) { saveQueue(q); console.log('[queue] Reset stuck items to queued'); }
 })();
 
 (function recoverStuckScheduleEntries() {
-  const sched = loadSchedule();
-  const { changed } = recoverStuckSchedule(sched);
-  if (changed) {
-    saveSchedule(sched);
-    console.log('[scheduler] Reset stuck uploading entries to pending');
+  try {
+    const sched = loadSchedule();
+    const { changed } = recoverStuckSchedule(sched);
+    if (changed) {
+      saveSchedule(sched);
+      console.log('[scheduler] Reset stuck uploading entries to pending');
+    }
+  } catch (err) {
+    console.error(`[scheduler] Startup recovery skipped: ${err.message}`);
   }
 })();
 
@@ -428,7 +582,7 @@ function saveSchedule(data) {
     appendAlert('CRITICAL: saveSchedule refused a non-dictionary write to schedule.json. Check server logs immediately.');
     throw new Error(msg);
   }
-  saveJSON(SCHEDULE_FILE, data);
+  persistOrRemember('schedule', SCHEDULE_FILE, data);
 }
 
 function connectedYoutubeAccountIds() {
@@ -506,7 +660,9 @@ function migrateLegacyTokens() {
   }
   fs.unlinkSync(LEGACY_TOKENS_FILE);
 }
-migrateLegacyTokens();
+try { migrateLegacyTokens(); } catch (err) {
+  console.error(`[migrate] Legacy token migration skipped: ${err.message}`);
+}
 
 // One-time migration: tag any pre-existing queue/schedule entries created
 // before multi-channel support with the "podcast" channel so they keep
@@ -526,9 +682,12 @@ function migrateChannelTags() {
   }
   if (schedChanged) saveSchedule(sched);
 }
-migrateChannelTags();
+try { migrateChannelTags(); } catch (err) {
+  console.error(`[migrate] Channel tag migration skipped: ${err.message}`);
+}
 
 function loadSchedule() {
+  if (memoryStore.schedule) return memoryStore.schedule;
   return loadJSON(SCHEDULE_FILE, {});
 }
 
@@ -552,7 +711,9 @@ function materializeCredentialsFromEnv() {
     }
   }
 }
-materializeCredentialsFromEnv();
+try { materializeCredentialsFromEnv(); } catch (err) {
+  console.error(`[auth] Credential materialize skipped: ${err.message}`);
+}
 
 function loadCredentials() {
   const envId = (process.env.YT_CLIENT_ID || '').trim();
@@ -1493,8 +1654,6 @@ async function runDiskCleanup() {
   }
 }
 
-let diskCleanupRunning = false;
-
 function maybeRunDiskCleanup() {
   if (diskCleanupRunning) return;
   diskCleanupRunning = true;
@@ -1595,9 +1754,27 @@ async function runScheduler() {
         s[filename].ytDoneAt = new Date().toISOString();
         delete s[filename].error;
         delete s[filename].retryAt;
+        if (shouldDeleteClip(s[filename], {
+          deleteAfterUpload: DELETE_CLIPS_AFTER_UPLOAD,
+          holdMs: CLEANUP_HOLD_MS,
+          now: new Date(),
+          instagramEnabled: instagramConfigured(),
+        })) {
+          try {
+            if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+            s[filename].fileDeleted = true;
+            s[filename].deletedAt = new Date().toISOString();
+            console.log(`[cleanup] Deleted clip after confirmed post: ${filename}`);
+          } catch (cleanupErr) {
+            console.error(`[cleanup] Failed to delete posted clip ${filename}: ${cleanupErr.message}`);
+          }
+        }
         saveSchedule(s);
         console.log(`[scheduler] ${filename}: done`);
         scheduleSyncToGitHub(`${filename} done`);
+        flushMemoryStore();
+        refreshStoragePause();
+        processQueue();
         if (entry.batchId) await checkAndCrossLink(entry.batchId);
         return;
       }
@@ -1700,10 +1877,29 @@ async function runScheduler() {
             delete s[filename].bufferRetry;
             delete s[filename].bufferRetryCount;
             delete s[filename].bufferRetryAt;
+            if (shouldDeleteClip(s[filename], {
+              deleteAfterUpload: DELETE_CLIPS_AFTER_UPLOAD,
+              holdMs: CLEANUP_HOLD_MS,
+              now: new Date(),
+              instagramEnabled: instagramConfigured(),
+            })) {
+              try {
+                const postedPath = resolveClipPath(filename);
+                if (fs.existsSync(postedPath)) fs.unlinkSync(postedPath);
+                s[filename].fileDeleted = true;
+                s[filename].deletedAt = new Date().toISOString();
+                console.log(`[cleanup] Deleted clip after confirmed post: ${filename}`);
+              } catch (cleanupErr) {
+                console.error(`[cleanup] Failed to delete posted clip ${filename}: ${cleanupErr.message}`);
+              }
+            }
             saveSchedule(s);
           }
           console.log(`[instagram] Done: ${filename}`);
           scheduleSyncToGitHub(`instagram done ${filename}`);
+          flushMemoryStore();
+          refreshStoragePause();
+          processQueue();
         })
         .catch(err => {
           const msg = err.message || '';
@@ -1735,6 +1931,12 @@ async function runScheduler() {
   maybeRunConnectionCheck();
   maybeRunPipelineErrorCheck();
   maybeRunDiskCleanup();
+  flushMemoryStore();
+  if (pausedForStorage) {
+    refreshStoragePause();
+    if (!pausedForStorage) processQueue();
+    else scheduleStorageRetry();
+  }
 }
 
 // Check 5 s after startup then every 60 s
@@ -1746,9 +1948,27 @@ setTimeout(processQueue, 3000);
 
 // ── Start ─────────────────────────────────────────────────────────────────────
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
-fs.mkdirSync(CLIPS_BASE_DIR, { recursive: true });
-fs.mkdirSync(DOWNLOADS_DIR, { recursive: true });
+try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (err) {
+  console.error(`[disk] Could not create DATA_DIR: ${err.message}`);
+}
+try { fs.mkdirSync(CLIPS_BASE_DIR, { recursive: true }); } catch (err) {
+  console.error(`[disk] Could not create CLIPS_BASE_DIR: ${err.message}`);
+}
+try { fs.mkdirSync(DOWNLOADS_DIR, { recursive: true }); } catch (err) {
+  console.error(`[disk] Could not create DOWNLOADS_DIR: ${err.message}`);
+}
+
+process.on('uncaughtException', (err) => {
+  if (isNoSpaceError(err)) {
+    pausedForStorage = true;
+    pauseReason = 'low disk space';
+    console.error(`[disk] ENOSPC — staying up to recover: ${err.message}`);
+    scheduleStorageRetry();
+    return;
+  }
+  console.error(err);
+  process.exit(1);
+});
 
 app.listen(PORT, '0.0.0.0', () => {
   const local = `http://localhost:${PORT}`;
