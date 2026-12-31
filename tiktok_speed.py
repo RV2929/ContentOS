@@ -97,8 +97,18 @@ def _extract_info(url: str, extra: dict | None = None) -> dict:
     opts = _ydl_base_opts()
     if extra:
         opts.update(extra)
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        return ydl.extract_info(url, download=False) or {}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=False) or {}
+    except Exception as first_exc:
+        # One alternate client is enough. Extra retries just repeat the bot check.
+        retry = dict(opts)
+        retry["extractor_args"] = {"youtube": {"player_client": ["android"]}}
+        try:
+            with yt_dlp.YoutubeDL(retry) as ydl:
+                return ydl.extract_info(url, download=False) or {}
+        except Exception:
+            raise first_exc
 
 
 def discover_recent_videos(limit_per_channel: int = 8) -> list[dict]:
@@ -110,6 +120,9 @@ def discover_recent_videos(limit_per_channel: int = 8) -> list[dict]:
             try:
                 info = _extract_info(url, {"extract_flat": "in_playlist", "playlistend": limit_per_channel})
             except Exception as exc:
+                message = str(exc)
+                if "does not have a" in message and "tab" in message:
+                    continue
                 print(f"[tiktok] Could not list {channel['handle']} {tab}: {exc}")
                 continue
             for entry in info.get("entries") or []:
@@ -285,7 +298,23 @@ def _caption_words(cues: list[dict], clip_start: float, clip_end: float) -> list
     return words
 
 
-def build_tiktok_ass(words: list[dict], duration: float) -> str:
+def _wrap_caption(text: str, width: int = 22) -> str:
+    words = (text or "").split()
+    if not words:
+        return ""
+    lines = []
+    current = words[0]
+    for word in words[1:]:
+        if len(current) + 1 + len(word) <= width:
+            current += " " + word
+        else:
+            lines.append(current)
+            current = word
+    lines.append(current)
+    return "\\N".join(_escape_ass(line) for line in lines[:3])
+
+
+def build_tiktok_ass(words: list[dict], duration: float, cues: list[dict] | None = None, clip_start: float = 0.0, clip_end: float | None = None) -> str:
     font = resolve_font_path()
     font_name = "Liberation Sans" if "liberation" in font.lower() else "DejaVu Sans"
     header = f"""[Script Info]
@@ -296,12 +325,25 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Caption,{font_name},78,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1,0,1,7,0,2,50,50,280,1
+Style: Caption,{font_name},72,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1,0,1,7,0,2,70,70,430,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events = [header.rstrip()]
+    if cues:
+        clip_end = duration if clip_end is None else clip_end
+        for cue in cues:
+            if cue["end"] <= clip_start or cue["start"] >= clip_end:
+                continue
+            start = max(0.0, float(cue["start"]) - clip_start)
+            end = min(duration, float(cue["end"]) - clip_start)
+            text = _wrap_caption(str(cue.get("text") or ""))
+            if end <= start or not text:
+                continue
+            events.append(f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},Caption,,0,0,0,,{text}")
+        return "\n".join(events) + "\n"
+
     groups = [words[i:i + 4] for i in range(0, len(words), 4)]
     for group in groups:
         start = group[0]["start"]
@@ -322,6 +364,76 @@ def _drawtext_escape(text: str) -> str:
     )
 
 
+# TikTok overlays the For You header near the top and the caption/music
+# controls near the bottom. Keep the title and subtitles inside that band.
+TITLE_TOP_PX = 250
+CAPTION_MARGIN_V = 430
+
+
+def _split_title_emojis(title: str) -> tuple[str, list[str]]:
+    emojis = [ch for ch in title if ord(ch) > 127 and not ch.isspace()][:2]
+    text = "".join(ch for ch in title if ord(ch) < 128).strip()
+    return text, emojis
+
+
+def render_title_banner(title: str, out_path: str) -> str:
+    """Draw a white title box with colour emoji inside the box, not over the words."""
+    from PIL import Image, ImageDraw, ImageFont
+    from clipper import render_emoji_png
+
+    text, emojis = _split_title_emojis(title)
+    font = ImageFont.truetype(resolve_font_path(), 46)
+    dummy = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(dummy)
+    bbox = draw.textbbox((0, 0), text or " ", font=font)
+    text_w = max(1, bbox[2] - bbox[0])
+    text_h = max(1, bbox[3] - bbox[1])
+    emoji_imgs = []
+    for emoji in emojis:
+        fd, png = tempfile.mkstemp(suffix=".png", prefix="contentos_tiktok_emoji_")
+        os.close(fd)
+        if render_emoji_png(emoji, png, pixel_size=58):
+            emoji_imgs.append(Image.open(png).convert("RGBA"))
+        if os.path.exists(png):
+            os.unlink(png)
+    gap = 10
+    emoji_w = sum(im.width for im in emoji_imgs) + gap * len(emoji_imgs)
+    pad_x, pad_y = 22, 14
+    box_w = min(980, text_w + emoji_w + pad_x * 2)
+    box_h = max(text_h, max((im.height for im in emoji_imgs), default=0)) + pad_y * 2
+    canvas = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle((0, 0, box_w - 1, box_h - 1), radius=16, fill=(255, 255, 255, 255))
+    text_x = pad_x
+    text_y = (box_h - text_h) // 2 - bbox[1]
+    draw.text((text_x, text_y), text, font=font, fill=(0, 0, 0, 255))
+    cursor = text_x + text_w + gap
+    for im in emoji_imgs:
+        canvas.paste(im, (cursor, (box_h - im.height) // 2), im)
+        cursor += im.width + gap
+    canvas.save(out_path)
+    return out_path
+
+
+def face_crop_filter(video_path: str, face_x: float) -> str:
+    """Crop a 9:16 window around the detected face, then scale to 1080x1920."""
+    try:
+        import cv2
+        cap = cv2.VideoCapture(video_path)
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        cap.release()
+    except Exception:
+        width = height = 0
+    if width <= 0 or height <= 0:
+        return "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
+    crop_w = min(width, max(2, int(height * 9 / 16) // 2 * 2))
+    crop_x = int(face_x * width - crop_w / 2)
+    crop_x = max(0, min(width - crop_w, crop_x))
+    crop_x -= crop_x % 2
+    return f"crop={crop_w}:{height}:{crop_x}:0,scale=1080:1920:flags=lanczos"
+
+
 def render_tiktok_clip(
     section_path: str,
     output_path: str,
@@ -331,7 +443,7 @@ def render_tiktok_clip(
     clip_end: float,
     section_offset: float,
 ) -> str:
-    from clipper import _detect_face_x, render_emoji_png
+    from clipper import _detect_face_x
 
     duration = max(CLIP_MIN_SECONDS, min(CLIP_MAX_SECONDS, clip_end - clip_start))
     local_start = max(0.0, clip_start - section_offset)
@@ -339,49 +451,28 @@ def render_tiktok_clip(
     words = _caption_words(cues, clip_start, clip_end)
     fd, ass_path = tempfile.mkstemp(suffix=".ass", prefix="contentos_tiktok_")
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(build_tiktok_ass(words, duration))
+        handle.write(build_tiktok_ass(words, duration, cues=cues, clip_start=clip_start, clip_end=clip_end))
 
-    emoji_pngs = []
-    overlays = []
-    emojis = [ch for ch in title if ord(ch) > 127 and not ch.isspace()][:2]
-    title_text = "".join(ch for ch in title if ord(ch) < 128).strip()
-    font = resolve_font_path().replace("\\", "\\\\").replace(":", "\\:")
+    fd, banner_path = tempfile.mkstemp(suffix=".png", prefix="contentos_tiktok_title_")
+    os.close(fd)
+    render_title_banner(title, banner_path)
     fonts_dir = resolve_fonts_dir().replace("\\", "\\\\").replace(":", "\\:")
     ass_esc = ass_path.replace("\\", "\\\\").replace(":", "\\:")
+    crop = face_crop_filter(section_path, face_x)
 
-    # 9:16 cover crop, no Clipperz watermark.
     vf = (
-        f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
-        f"crop=1080:1920,subtitles='{ass_esc}':fontsdir='{fonts_dir}',"
-        f"drawtext=text='{_drawtext_escape(title_text)}':fontfile='{font}':"
-        f"fontsize=48:fontcolor=black:box=1:boxcolor=white:boxborderw=18:"
-        f"x=(w-text_w)/2:y=150[base]"
+        f"[0:v]{crop},subtitles='{ass_esc}':fontsdir='{fonts_dir}'[cap];"
+        f"[cap][1:v]overlay=(W-w)/2:{TITLE_TOP_PX}[vout]"
     )
-    current = "base"
-    extra_inputs: list[str] = []
-    next_idx = 1
-    for i, emoji in enumerate(emojis):
-        fd, png = tempfile.mkstemp(suffix=".png", prefix="contentos_tiktok_emoji_")
-        os.close(fd)
-        if render_emoji_png(emoji, png, pixel_size=72):
-            emoji_pngs.append(png)
-            extra_inputs.extend(["-i", png])
-            out = f"em{i}"
-            x = 780 + i * 80
-            vf += f";[{current}][{next_idx}:v]overlay={x}:148[{out}]"
-            current = out
-            next_idx += 1
-        elif os.path.exists(png):
-            os.unlink(png)
 
     cmd = [
         FFMPEG, "-y",
         "-ss", f"{local_start:.2f}",
         "-i", section_path,
-        *extra_inputs,
+        "-i", banner_path,
         "-t", f"{duration:.2f}",
         "-filter_complex", vf,
-        "-map", f"[{current}]",
+        "-map", "[vout]",
         "-map", "0:a?",
         "-c:v", "libx264", "-preset", "fast", "-crf", os.environ.get("CLIP_CRF", "26"),
         "-c:a", "aac", "-b:a", "128k",
@@ -395,9 +486,8 @@ def render_tiktok_clip(
     finally:
         if os.path.exists(ass_path):
             os.unlink(ass_path)
-        for png in emoji_pngs:
-            if os.path.exists(png):
-                os.unlink(png)
+        if os.path.exists(banner_path):
+            os.unlink(banner_path)
     return output_path
 
 
@@ -510,6 +600,9 @@ def process_video(url: str, *, sample: bool = False, max_clips: int = 2) -> list
                 "platform": "tiktok",
                 "sourceUrl": url,
                 "sourceVideoId": meta["info"].get("id"),
+                "sourceTitle": meta.get("title") or "",
+                "clipStart": start,
+                "clipEnd": end,
                 "visibility": "public",
             }
             save_schedule(schedule)
@@ -561,7 +654,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.samples:
         paths = generate_samples(args.samples)
-        print(json.dumps({"ok": True, "samples": paths, "posted": False}))
+        schedule = load_schedule()
+        samples = []
+        for path in paths:
+            entry = schedule.get(os.path.basename(path), {})
+            samples.append({
+                "path": path,
+                "title": entry.get("title"),
+                "caption": entry.get("description"),
+                "sourceUrl": entry.get("sourceUrl"),
+                "sourceTitle": entry.get("sourceTitle"),
+                "clipStart": entry.get("clipStart"),
+                "clipEnd": entry.get("clipEnd"),
+            })
+        print(json.dumps({"ok": True, "samples": samples, "posted": False}))
         return 0 if paths else 1
 
     if args.discover:

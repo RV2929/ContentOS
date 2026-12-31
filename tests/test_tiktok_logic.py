@@ -1,5 +1,6 @@
 import datetime
 
+from tiktok_speed import face_crop_filter, render_title_banner
 from tiktok_logic import (
     can_publish_tiktok_now,
     can_start_tiktok_work,
@@ -155,3 +156,38 @@ def test_speed_channel_allowlist_and_caption_credit():
     assert "😭" in title or "🤣" in title
     caption = tiktok_caption(title)
     assert "Credit: IShowSpeed" in caption
+
+
+def test_title_banner_keeps_emoji_inside_the_white_box(tmp_path):
+    out = tmp_path / "title.png"
+    render_title_banner("Who gave bro these ideas 😭🤣", str(out))
+    from PIL import Image
+    image = Image.open(out)
+    assert image.width > 200
+    assert image.height > 40
+    # Right edge should still be white box, not a cropped-off emoji sitting outside.
+    pixel = image.getpixel((image.width - 3, image.height // 2))
+    assert pixel[0] > 240 and pixel[1] > 240 and pixel[2] > 240
+
+
+def test_face_crop_filter_falls_back_when_size_unknown():
+    filt = face_crop_filter("/no/such/video.mp4", 0.8)
+    assert "crop=1080:1920" in filt
+
+
+def test_captions_follow_cue_timing_instead_of_crossing_cues():
+    from tiktok_speed import build_tiktok_ass
+    ass = build_tiktok_ass(
+        [],
+        12.0,
+        cues=[
+            {"start": 0.0, "end": 4.0, "text": "who gave bro these ideas"},
+            {"start": 4.0, "end": 8.0, "text": "speed was not ready for that"},
+        ],
+        clip_start=0.0,
+        clip_end=12.0,
+    )
+    assert "who gave bro these" in ass
+    assert "speed was not ready" in ass
+    assert "0:00:04.00" in ass
+    assert "ready for that chat" not in ass
