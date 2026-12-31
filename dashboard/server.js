@@ -20,6 +20,7 @@ const {
 } = require('./lib/paths');
 const {
   normalizeChannel,
+  isTiktokChannel,
   resolveAccountIdForChannel,
   classifyUploadError,
   recoverStuckSchedule,
@@ -44,6 +45,13 @@ const {
   sweepDownloads,
   sweepStaleJsonTemps,
 } = require('./lib/mediaCleanup');
+const {
+  tiktokChannelEnabled,
+  tiktokPublishEnabled,
+  canPublishTiktokNow,
+  canStartTiktokWork,
+  MAX_FINISHED_CLIPS,
+} = require('./lib/tiktokLogic');
 
 function loadDotEnv() {
   const envPath = path.join(CONTENTOS_DIR, '.env');
@@ -133,6 +141,9 @@ const QUEUE_DATA_FILE = path.join(__dirname, 'public', 'queue-data.json');
 const RUN_SH             = path.join(CONTENTOS_DIR, 'run.sh');
 const VENV_PYTHON        = pythonBin();
 const INSTAGRAM_POSTER   = path.join(CONTENTOS_DIR, 'instagram_poster.py');
+const TIKTOK_PIPELINE    = path.join(CONTENTOS_DIR, 'tiktok_speed.py');
+const ZERNIO_POSTER      = path.join(CONTENTOS_DIR, 'zernio_poster.py');
+const TIKTOK_STATE_FILE  = path.join(DATA_DIR, 'tiktok-state.json');
 const PERFORMANCE_COLLECTOR   = path.join(CONTENTOS_DIR, 'collect_performance.py');
 const PERFORMANCE_STATE_FILE  = path.join(DATA_DIR, 'performance-state.json');
 const ALERTS_LOG_FILE         = path.join(DATA_DIR, 'alerts.log');
@@ -345,6 +356,52 @@ app.delete('/api/queue/:id', (req, res) => {
 
 let queueBusy = false;
 let lastQueueChannel = null;
+let tiktokBusy = false;
+let lastTiktokDiscoveryAt = 0;
+
+function dirBytes(dir) {
+  let total = 0;
+  let entries = [];
+  try { entries = fs.readdirSync(dir); } catch (_) { return 0; }
+  for (const name of entries) {
+    const filePath = path.join(dir, name);
+    try {
+      const stat = fs.statSync(filePath);
+      if (stat.isFile()) total += stat.size;
+      else if (stat.isDirectory()) total += dirBytes(filePath);
+    } catch (_) { /* ignore races */ }
+  }
+  return total;
+}
+
+function tiktokDiskSnapshot() {
+  const clipsDir = path.join(CLIPS_BASE_DIR, 'tiktok');
+  const dlDir = path.join(DOWNLOADS_DIR, 'tiktok');
+  const schedule = loadSchedule();
+  let finishedUnposted = 0;
+  try {
+    for (const name of fs.readdirSync(clipsDir)) {
+      if (!/\.mp4$/i.test(name)) continue;
+      const entry = schedule[name] || {};
+      if (entry.status === 'done' && entry.fileDeleted) continue;
+      if (entry.status !== 'done') finishedUnposted += 1;
+    }
+  } catch (_) { /* folder may not exist yet */ }
+  return {
+    tiktokBytes: dirBytes(clipsDir) + dirBytes(dlDir),
+    finishedUnposted,
+    freeBytes: currentDiskUsage().freeBytes,
+  };
+}
+
+function tiktokWorkAllowed() {
+  const snap = tiktokDiskSnapshot();
+  return canStartTiktokWork(snap);
+}
+
+function pickTiktokQueuedItem(queue) {
+  return (queue || []).find((item) => item && item.status === 'queued' && isTiktokChannel(item.channel)) || null;
+}
 
 async function processQueue() {
   if (queueBusy) return;
@@ -360,12 +417,26 @@ async function processQueue() {
       console.error(`[disk] Download sweep failed: ${err.message}`);
     }
   }
-  if (refreshStoragePause()) {
-    scheduleStorageRetry();
-    return;
-  }
+  const storagePaused = refreshStoragePause();
   const q = loadQueue();
-  const next = pickNextQueuedItem(q.queue, lastQueueChannel);
+  let next = null;
+  if (storagePaused) {
+    // YouTube jobs wait for the 1.5 GiB floor. TikTok section downloads are
+    // small enough to keep going as long as the 230 MB / 256 MB floors hold.
+    const tiktokNext = pickTiktokQueuedItem(q.queue);
+    if (tiktokNext && tiktokWorkAllowed().ok) next = tiktokNext;
+    else {
+      scheduleStorageRetry();
+      return;
+    }
+  } else {
+    next = pickNextQueuedItem(q.queue, lastQueueChannel);
+    if (next && isTiktokChannel(next.channel) && !tiktokWorkAllowed().ok) {
+      const youtubeNext = (q.queue || []).find((item) => item && item.status === 'queued' && !isTiktokChannel(item.channel));
+      next = youtubeNext || null;
+      if (!next) return;
+    }
+  }
   if (!next) return;
 
   queueBusy = true;
@@ -384,9 +455,13 @@ async function processQueue() {
     const schedBefore = new Set(Object.keys(loadSchedule()));
 
     await new Promise((resolve, reject) => {
-      const runArgs = [RUN_SH, url, '--channel', channel];
-      if (skipCaptions) runArgs.push('--skip-captions');
-      const proc = spawn('bash', runArgs, { cwd: CONTENTOS_DIR });
+      const isTiktok = isTiktokChannel(channel);
+      const proc = isTiktok
+        ? spawn(VENV_PYTHON, [TIKTOK_PIPELINE, '--url', url, '--channel', 'tiktok'], {
+            cwd: CONTENTOS_DIR,
+            env: { ...process.env, TIKTOK_ALLOW_MANUAL: '1' },
+          })
+        : spawn('bash', skipCaptions ? [RUN_SH, url, '--channel', channel, '--skip-captions'] : [RUN_SH, url, '--channel', channel], { cwd: CONTENTOS_DIR });
       let stderr = '';
 
       proc.stdout.on('data', chunk => {
@@ -1023,6 +1098,9 @@ function handleInstagramUpload(req, res) {
              `Run the pipeline to generate metadata before retrying.`,
     });
   }
+  if (isTiktokChannel(existingEntry.channel)) {
+    return res.status(400).json({ error: 'TikTok Speed clips cannot be posted to Instagram' });
+  }
 
   const title  = existingEntry.title;
   const caption = buildInstagramCaption(title, existingEntry);
@@ -1067,6 +1145,11 @@ app.post('/api/upload/youtube', (req, res) => {
   const { filename, title, description, visibility, accountId } = req.body;
   if (!filename) return res.status(400).json({ error: 'filename required' });
   if (!accountId) return res.status(400).json({ error: 'Choose which YouTube account to upload to' });
+
+  const scheduled = loadSchedule()[filename];
+  if (scheduled && isTiktokChannel(scheduled.channel)) {
+    return res.status(400).json({ error: 'TikTok Speed clips cannot be uploaded to YouTube' });
+  }
 
   const filePath = resolveClipPath(filename);
   if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'Clip not found' });
@@ -1545,6 +1628,7 @@ function safeNameSlug(text, maxLen = 40) {
 function isClipFullyPosted(entry) {
   if (entry.status !== 'done') return false;
   const channel = normalizeChannel(entry.channel);
+  if (channel === 'tiktok') return true;
   if (channel === 'podcast' && instagramConfigured()) {
     return entry.bufferStatus === 'done';
   }
@@ -1564,6 +1648,9 @@ function cleanupReadyAt(entry) {
   if (channel === 'podcast') {
     const valid = [ytTime, bufTime].filter(t => !Number.isNaN(t));
     laterMs = valid.length ? Math.max(...valid) : schedTime;
+  } else if (channel === 'tiktok') {
+    const ttTime = entry.tiktokDoneAt ? Date.parse(entry.tiktokDoneAt) : NaN;
+    laterMs = !Number.isNaN(ttTime) ? ttTime : schedTime;
   } else {
     laterMs = !Number.isNaN(ytTime) ? ytTime : schedTime;
   }
@@ -1695,6 +1782,7 @@ async function runScheduler() {
   for (const [filename, entry] of Object.entries(schedule)) {
     if (!anyConnected) break;
     if (entry.status !== 'pending') continue;
+    if (isTiktokChannel(entry.channel)) continue;
     if (schedulingInProgress.has(filename)) continue;
     if (new Date(entry.scheduledAt) > now) continue;
     if (entry.retryAt && new Date(entry.retryAt) > now) continue;
@@ -1704,6 +1792,7 @@ async function runScheduler() {
     // normalizeChannel() defaults those to "podcast". Fall back to a connected
     // legacy yt-1 account when the channel-specific yo-* tokens are missing.
     const accountId = entry.accountId || resolveAccountIdForChannel(normalizeChannel(entry.channel), connectedIds);
+    if (!accountId) continue;
     if (pausedAccounts.has(accountId)) continue;
     if (!fs.existsSync(tokensFileFor(accountId))) continue; // chosen account got disconnected — skip until reconnected
 
@@ -1836,6 +1925,7 @@ async function runScheduler() {
 
     const igSchedule = loadSchedule();
     for (const [filename, entry] of Object.entries(igSchedule)) {
+      if (isTiktokChannel(entry.channel)) continue;
       if (normalizeChannel(entry.channel) !== 'podcast' && process.env.INSTAGRAM_ALL_CHANNELS !== '1') continue;
       if (!instagramReady(entry, now)) continue;
       if (bufferInProgress.has(filename)) continue;
@@ -1927,6 +2017,8 @@ async function runScheduler() {
     }
   }
 
+  maybePublishTiktok();
+  maybeDiscoverTiktok();
   maybeRunPerformanceCollector();
   maybeRunConnectionCheck();
   maybeRunPipelineErrorCheck();
@@ -1937,6 +2029,147 @@ async function runScheduler() {
     if (!pausedForStorage) processQueue();
     else scheduleStorageRetry();
   }
+}
+
+function loadTiktokState() {
+  return loadJSON(TIKTOK_STATE_FILE, { processedVideoIds: [], warmupStartedAt: null });
+}
+
+function enqueueTiktokUrl(url, title) {
+  const q = loadQueue();
+  if (findDuplicateQueueItem(q, url)) return false;
+  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  q.queue.push({
+    id, url, title: title || '', status: 'queued',
+    channel: 'tiktok',
+    skipCaptions: false,
+    addedAt: new Date().toISOString(), startedAt: null,
+    completedAt: null, clipsCount: 0, batchId: null, error: null,
+  });
+  saveQueue(q);
+  writeQueueData();
+  return true;
+}
+
+function maybeDiscoverTiktok() {
+  if (!tiktokChannelEnabled()) return;
+  if (tiktokBusy || queueBusy) return;
+  if (Date.now() - lastTiktokDiscoveryAt < 30 * 60 * 1000) return;
+  const work = tiktokWorkAllowed();
+  if (!work.ok) {
+    console.log(`[tiktok] Discovery paused: ${work.reason}`);
+    return;
+  }
+  lastTiktokDiscoveryAt = Date.now();
+  tiktokBusy = true;
+  const proc = spawn(VENV_PYTHON, [TIKTOK_PIPELINE, '--discover'], { cwd: CONTENTOS_DIR });
+  let stdout = '';
+  proc.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+  proc.stderr.on('data', (chunk) => process.stderr.write(chunk));
+  proc.on('close', () => {
+    tiktokBusy = false;
+    try {
+      const line = stdout.trim().split('\n').filter(Boolean).pop() || '{}';
+      const payload = JSON.parse(line);
+      const videos = payload.videos || [];
+      let added = 0;
+      for (const video of videos.slice(0, 3)) {
+        if (tiktokDiskSnapshot().finishedUnposted >= MAX_FINISHED_CLIPS) break;
+        if (enqueueTiktokUrl(video.url, video.title)) added += 1;
+      }
+      if (added) {
+        console.log(`[tiktok] Queued ${added} Speed video(s)`);
+        processQueue();
+      }
+    } catch (err) {
+      console.error(`[tiktok] Discovery parse failed: ${err.message}`);
+    }
+  });
+}
+
+function maybePublishTiktok() {
+  if (!tiktokPublishEnabled()) return;
+  if (tiktokBusy) return;
+  const state = loadTiktokState();
+  if (!state.warmupStartedAt) return;
+  const schedule = loadSchedule();
+  const gate = canPublishTiktokNow(schedule, { startedAt: state.warmupStartedAt, now: new Date() });
+  if (!gate.ok) return;
+
+  const now = new Date();
+  const due = Object.entries(schedule)
+    .filter(([, entry]) => isTiktokChannel(entry.channel) && entry.status === 'pending')
+    .filter(([, entry]) => !entry.scheduledAt || new Date(entry.scheduledAt) <= now)
+    .filter(([, entry]) => !entry.retryAt || new Date(entry.retryAt) <= now)
+    .sort((a, b) => String(a[1].scheduledAt || '').localeCompare(String(b[1].scheduledAt || '')));
+  if (!due.length) return;
+
+  const [filename, entry] = due[0];
+  const filePath = resolveClipPath(filename);
+  if (!fs.existsSync(filePath)) {
+    const s = loadSchedule();
+    if (s[filename]) {
+      s[filename].status = 'failed';
+      s[filename].error = 'File not found';
+      saveSchedule(s);
+    }
+    return;
+  }
+
+  tiktokBusy = true;
+  const s0 = loadSchedule();
+  if (s0[filename]) {
+    s0[filename].status = 'uploading';
+    s0[filename].uploadStartedAt = now.toISOString();
+    saveSchedule(s0);
+  }
+  console.log(`[tiktok] Publishing ${filename} to @yteditsss_`);
+
+  const proc = spawn(VENV_PYTHON, [ZERNIO_POSTER, filePath, entry.description || entry.title || ''], {
+    cwd: CONTENTOS_DIR,
+  });
+  let stdout = '';
+  let stderr = '';
+  proc.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+  proc.stderr.on('data', (chunk) => { stderr += chunk.toString(); process.stderr.write(chunk); });
+  proc.on('close', (code) => {
+    tiktokBusy = false;
+    let result = {};
+    try { result = JSON.parse((stdout.trim().split('\n').filter(Boolean).pop()) || '{}'); } catch (_) { result = {}; }
+    const s = loadSchedule();
+    if (!s[filename]) return;
+    if (code === 0 && result.ok) {
+      s[filename].status = 'done';
+      s[filename].tiktokDoneAt = new Date().toISOString();
+      if (result.postId) s[filename].tiktokPostId = result.postId;
+      delete s[filename].error;
+      if (shouldDeleteClip(s[filename], {
+        deleteAfterUpload: DELETE_CLIPS_AFTER_UPLOAD,
+        holdMs: CLEANUP_HOLD_MS,
+        now: new Date(),
+        instagramEnabled: false,
+      })) {
+        try {
+          if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+          s[filename].fileDeleted = true;
+          s[filename].deletedAt = new Date().toISOString();
+          console.log(`[cleanup] Deleted TikTok clip after confirmed post: ${filename}`);
+        } catch (cleanupErr) {
+          console.error(`[cleanup] Failed to delete posted TikTok clip ${filename}: ${cleanupErr.message}`);
+        }
+      }
+      saveSchedule(s);
+      refreshStoragePause();
+      processQueue();
+      return;
+    }
+    const msg = result.error || stderr.slice(-200) || `poster exited ${code}`;
+    s[filename].status = 'pending';
+    s[filename].error = String(msg).slice(0, 300);
+    s[filename].retryAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+    saveSchedule(s);
+    console.error(`[tiktok] Publish failed closed: ${msg}`);
+  });
 }
 
 // Check 5 s after startup then every 60 s

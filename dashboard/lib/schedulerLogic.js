@@ -39,19 +39,28 @@ const DEFAULT_YOUTUBE_ACCOUNTS = [
   { id: 'yo-1783880594361', platform: 'youtube', name: 'Founders29x' },
 ];
 
-const CHANNEL_CLIP_FOLDERS = ['podcast', 'minddecoded', 'founders', 'football', 'streamers'];
+const CHANNEL_CLIP_FOLDERS = ['podcast', 'minddecoded', 'founders', 'football', 'streamers', 'tiktok'];
+const TIKTOK_CHANNEL_ALIASES = new Set(['tiktok', 'yteditsss', 'yteditsss_', 'speed']);
+
+function isTiktokChannel(channel) {
+  if (!channel) return false;
+  return TIKTOK_CHANNEL_ALIASES.has(String(channel).trim().toLowerCase());
+}
 
 function normalizeChannel(channel) {
   if (channel === 'minddecoded' || channel === 'football') return 'minddecoded';
   if (channel === 'founders' || channel === 'streamers') return 'founders';
+  if (isTiktokChannel(channel)) return 'tiktok';
   return 'podcast';
 }
 
 function accountIdForChannel(channel) {
+  if (isTiktokChannel(channel) || normalizeChannel(channel) === 'tiktok') return null;
   return CHANNEL_ACCOUNT_MAP[normalizeChannel(channel)] || CHANNEL_ACCOUNT_MAP.podcast;
 }
 
 function resolveAccountIdForChannel(channel, connectedAccountIds) {
+  if (isTiktokChannel(channel) || normalizeChannel(channel) === 'tiktok') return null;
   const preferred = accountIdForChannel(channel);
   if (!connectedAccountIds) return preferred;
   const connected = connectedAccountIds instanceof Set
@@ -152,6 +161,7 @@ function applyTransientRetry(entry, message, now = new Date()) {
 function isClipFullyPosted(entry, { instagramEnabled = true } = {}) {
   if (!entry || entry.status !== 'done') return false;
   const channel = normalizeChannel(entry.channel);
+  if (channel === 'tiktok') return true;
   if (channel === 'podcast' && instagramEnabled) {
     return entry.bufferStatus === 'done';
   }
@@ -183,6 +193,7 @@ function instagramReady(entry, now = new Date()) {
 
 function resolveRetryAccountId(entry) {
   if (!entry) return accountIdForChannel('podcast');
+  if (isTiktokChannel(entry.channel)) return null;
   return entry.accountId || accountIdForChannel(entry.channel);
 }
 
@@ -196,6 +207,7 @@ module.exports = {
   LEGACY_FALLBACK_ACCOUNT_ID,
   dailyYoutubeCap,
   dailyInstagramCap,
+  isTiktokChannel,
   normalizeChannel,
   accountIdForChannel,
   resolveAccountIdForChannel,

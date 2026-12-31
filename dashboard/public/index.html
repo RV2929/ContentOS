@@ -601,6 +601,7 @@
     <button class="channel-tab active" data-channel="podcast">Clipperz29</button>
     <button class="channel-tab" data-channel="minddecoded">MindDecoded29</button>
     <button class="channel-tab" data-channel="founders">Founders29x</button>
+    <button class="channel-tab" data-channel="tiktok">@yteditsss_</button>
   </div>
 
   <!-- ── URL Queue ── -->
@@ -782,6 +783,7 @@ const CHANNEL_ACCOUNT_MAP = {
 function canonicalChannel(channel) {
   if (channel === 'minddecoded' || channel === 'football') return 'minddecoded';
   if (channel === 'founders' || channel === 'streamers') return 'founders';
+  if (channel === 'tiktok' || channel === 'yteditsss' || channel === 'yteditsss_' || channel === 'speed') return 'tiktok';
   return 'podcast';
 }
 
@@ -890,7 +892,7 @@ function renderPerformance() {
     const clipCell = r.externalLink
       ? `<a href="${r.externalLink}" target="_blank" rel="noopener">${title}</a>`
       : title;
-    const channelLabel = { minddecoded: 'MindDecoded29', founders: 'Founders29x' }[canonicalChannel(r.channel)] || 'Clipperz29';
+    const channelLabel = { minddecoded: 'MindDecoded29', founders: 'Founders29x', tiktok: '@yteditsss_' }[canonicalChannel(r.channel)] || 'Clipperz29';
     const posted = r.postedAt ? formatPostedAt(r.postedAt) : '—';
     return `<tr>
       <td>${clipCell}</td>

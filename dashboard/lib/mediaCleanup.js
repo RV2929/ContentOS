@@ -85,7 +85,7 @@ function clipStillNeeded(entry, { instagramEnabled = false } = {}) {
   if (!entry || typeof entry !== 'object') return true;
   if (entry.fileDeleted) return false;
   if (entry.status === 'pending' || entry.status === 'uploading') return true;
-  if (entry.status === 'failed') return true;
+  if (entry.status === 'failed' || entry.status === 'sample') return true;
   if (instagramEnabled && entry.bufferStatus && entry.bufferStatus !== 'done') return true;
   return entry.status !== 'done';
 }
