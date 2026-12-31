@@ -8,10 +8,12 @@ from tiktok_logic import (
     destination_matches,
     is_speed_channel_id,
     is_tiktok_channel,
+    moment_is_visually_strong,
     next_tiktok_slot,
     pick_moments,
     playful_title,
     section_download_bounds,
+    section_is_weak,
     tiktok_caption,
     warmup_day_number,
 )
@@ -110,6 +112,18 @@ def test_disk_budget_never_deletes_unposted_and_caps_peak():
     assert below_youtube_pause is True
 
 
+def test_pick_moments_works_without_captions():
+    moments = pick_moments(
+        duration=3 * 3600,
+        heatmap=[{"start_time": 1200, "end_time": 1230, "value": 0.9}],
+        chapters=[{"start_time": 100, "end_time": 400, "title": "Speed finds the aux cord"}],
+        captions=[],
+        limit=2,
+    )
+    assert moments
+    assert all(item["reason"] in ("heatmap", "chapter") for item in moments)
+
+
 def test_pick_moments_uses_heatmap_and_stays_short():
     moments = pick_moments(
         duration=3 * 3600,
@@ -161,8 +175,27 @@ def test_speed_channel_allowlist_and_caption_credit():
     assert not is_speed_channel_id("UCnotspeed")
     title = playful_title("who gave bro these ideas", 0)
     assert "😭" in title or "🤣" in title
+    assert "DJKhalid" not in title
     caption = tiktok_caption(title)
     assert "Credit: IShowSpeed" in caption
+
+
+def test_titles_come_from_clip_content_not_example_fallbacks():
+    first = playful_title("Oh", 1, video_title="I JOINED BTS!")
+    second = playful_title("Jamal snatched the chicken", 1, video_title="KFC stream")
+    third = playful_title("", 1, video_title="", chapter_title="Speed finds the aux cord")
+    assert "DJKhalid" not in first
+    assert "BTS" in first
+    assert "Jamal" in second or "chicken" in second.lower()
+    assert "aux" in third.lower()
+    assert first != second
+
+
+def test_weak_speech_is_skipped_unless_heatmap_is_strong():
+    assert section_is_weak("Oh") is True
+    assert section_is_weak("who gave bro these ideas") is False
+    assert moment_is_visually_strong({"reason": "heatmap", "score": 3.9}) is True
+    assert moment_is_visually_strong({"reason": "spaced", "score": 0.4}) is False
 
 
 def test_title_banner_keeps_emoji_inside_the_white_box(tmp_path):

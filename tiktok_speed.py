@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from json_io import atomic_write_json, load_json
@@ -28,15 +29,19 @@ from tiktok_logic import (
     SPEED_CHANNELS,
     TIKTOK_CHANNEL,
     can_start_tiktok_work,
+    chapter_title_for_window,
     is_speed_channel_id,
     london_now,
+    moment_is_visually_strong,
     next_tiktok_slot,
     pick_moments,
     playful_title,
     section_download_bounds,
+    section_is_weak,
     tiktok_caption,
     tiktok_channel_enabled,
     video_is_finished,
+    window_caption_text,
 )
 
 FFMPEG = ffmpeg_bin()
@@ -185,13 +190,31 @@ def fetch_captions(info: dict) -> list[dict]:
                 break
     if not url:
         return []
+    body = ""
+    last_error = None
     try:
         import requests
-        response = requests.get(url, timeout=30)
-        response.raise_for_status()
-        body = response.text
+        for attempt in range(3):
+            try:
+                response = requests.get(url, timeout=30)
+                if response.status_code == 429:
+                    last_error = f"429 Too Many Requests (attempt {attempt + 1})"
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                response.raise_for_status()
+                body = response.text
+                last_error = None
+                break
+            except Exception as exc:
+                last_error = str(exc)
+                if "429" in last_error:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                break
     except Exception as exc:
-        print(f"[tiktok] Caption download failed: {exc}")
+        last_error = str(exc)
+    if last_error or not body:
+        print(f"[tiktok] Caption download failed: {last_error or 'empty caption body'}")
         return []
     if body.lstrip().startswith("{"):
         try:
@@ -228,6 +251,54 @@ def inspect_video(url: str) -> dict:
         "title": info.get("title") or "",
         "channel_id": channel_id,
     }
+
+
+def transcribe_section(section_path: str, offset: float) -> list[dict]:
+    """Transcribe a short downloaded section with the existing faster-whisper setup."""
+    from transcriber import load_transcript, transcribe
+
+    model_size = os.environ.get("TIKTOK_WHISPER_MODEL", os.environ.get("WHISPER_MODEL", "base")).strip() or "base"
+    transcript_path = transcribe(section_path, model_size=model_size)
+    transcript = load_transcript(transcript_path)
+    cues = []
+    for seg in transcript.get("segments") or []:
+        text = str(seg.get("text") or "").strip()
+        if not text:
+            continue
+        cues.append({
+            "start": float(seg.get("start") or 0) + offset,
+            "end": float(seg.get("end") or 0) + offset,
+            "text": text,
+        })
+    for sidecar in (
+        transcript_path,
+        os.path.splitext(section_path)[0] + ".transcript.partial.json",
+    ):
+        if sidecar and os.path.isfile(sidecar):
+            try:
+                os.unlink(sidecar)
+            except OSError:
+                pass
+    return cues
+
+
+def captions_for_section(
+    youtube_cues: list[dict],
+    section_path: str,
+    clip_start: float,
+    clip_end: float,
+    section_offset: float,
+) -> list[dict]:
+    window_text = window_caption_text(youtube_cues, clip_start, clip_end)
+    if window_text and not section_is_weak(window_text):
+        return youtube_cues
+    print("[tiktok] YouTube captions missing or too thin — transcribing the downloaded section")
+    try:
+        local_cues = transcribe_section(section_path, section_offset)
+    except Exception as exc:
+        print(f"[tiktok] Local transcription failed: {exc}")
+        return youtube_cues
+    return local_cues or youtube_cues
 
 
 def download_section(url: str, start: float, end: float, dest_dir: Path) -> str:
@@ -559,7 +630,7 @@ def process_video(url: str, *, sample: bool = False, max_clips: int = 2) -> list
         heatmap=meta["heatmap"],
         chapters=meta["chapters"],
         captions=meta["captions"],
-        limit=max_clips,
+        limit=max(max_clips * 3, max_clips),
     )
     if not moments:
         print("[tiktok] No usable moments found")
@@ -568,10 +639,13 @@ def process_video(url: str, *, sample: bool = False, max_clips: int = 2) -> list
     state = ensure_warmup_started()
     schedule = load_schedule()
     outputs = []
+    used_titles: set[str] = set()
     work_dir = _tiktok_downloads()
     clip_dir = _tiktok_clips()
 
     for index, moment in enumerate(moments, 1):
+        if len(outputs) >= max_clips:
+            break
         if not sample and finished_unposted_count(schedule) >= MAX_FINISHED_CLIPS:
             print("[tiktok] Holding at 10 finished clips")
             break
@@ -586,15 +660,23 @@ def process_video(url: str, *, sample: bool = False, max_clips: int = 2) -> list
         try:
             print(f"[tiktok] Downloading section {dl_start:.1f}-{dl_end:.1f}s only")
             section_path = download_section(url, dl_start, dl_end, work_dir)
-            window_text = " ".join(
-                cue["text"] for cue in meta["captions"]
-                if cue["end"] > start and cue["start"] < end
+            cues = captions_for_section(meta["captions"], section_path, start, end, dl_start)
+            window_text = window_caption_text(cues, start, end)
+            if section_is_weak(window_text) and not moment_is_visually_strong(moment):
+                print(f"[tiktok] Skipping weak section {start:.1f}-{end:.1f}s ({window_text[:40]!r})")
+                continue
+            title = playful_title(
+                window_text,
+                index=len(outputs),
+                video_title=meta.get("title") or "",
+                chapter_title=chapter_title_for_window(meta.get("chapters"), start, end),
+                used=used_titles,
             )
-            title = playful_title(window_text, index=index)
-            filename = f"{_safe_stem(meta['title'])}_{meta['info'].get('id', 'vid')}_tt{index:02d}.mp4"
+            used_titles.add(title)
+            filename = f"{_safe_stem(meta['title'])}_{meta['info'].get('id', 'vid')}_tt{len(outputs) + 1:02d}.mp4"
             out_path = str(clip_dir / filename)
             render_tiktok_clip(
-                section_path, out_path, title, meta["captions"], start, end, dl_start,
+                section_path, out_path, title, cues, start, end, dl_start,
             )
             slot = next_tiktok_slot(schedule, started_at=state["warmupStartedAt"])
             schedule[filename] = {

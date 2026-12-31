@@ -587,6 +587,11 @@ function refreshStoragePause(usage = currentDiskUsage()) {
   } else if (!nextPaused && pausedForStorage) {
     console.log(`[disk] Resuming queue processing — ${usage.freeBytes} bytes free`);
     pauseReason = null;
+  } else if (nextPaused) {
+    // Keep health text aligned with the current free-space reading.
+    pauseReason = `only ${usage.freeBytes} bytes free`;
+  } else {
+    pauseReason = null;
   }
   pausedForStorage = nextPaused;
   return pausedForStorage;
