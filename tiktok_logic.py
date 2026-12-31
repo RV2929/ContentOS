@@ -45,17 +45,17 @@ SPEED_CHANNELS = (
 )
 SPEED_CHANNEL_IDS = {row["channel_id"] for row in SPEED_CHANNELS}
 
-PLAYFUL_TITLES = (
-    "Who gave bro these ideas",
-    "DJKhalid back at it again",
-    "Speed was not ready",
-    "Bro really tried that",
-    "This went left quick",
-    "No way he said that",
-    "Chat is never beating this",
-    "He doubled down immediately",
-)
 PLAYFUL_EMOJIS = ("😭", "🤣", "💀", "😳", "🔥")
+EXAMPLE_TITLE_STEMS = (
+    "who gave bro these ideas",
+    "djkhalid back at it again",
+    "speed was not ready",
+    "bro really tried that",
+    "this went left quick",
+    "no way he said that",
+    "chat is never beating this",
+    "he doubled down immediately",
+)
 
 
 def env_flag(name: str, default: bool = False) -> bool:
@@ -354,7 +354,8 @@ def pick_moments(
             scored.append((1.2, window[0], window[1], "caption"))
 
     if not scored:
-        # Last resort: a few evenly spaced windows, still never the whole VOD.
+        # Captions may be missing after a 429. Heatmap/chapters already ran;
+        # fall back to spaced windows, still never the whole VOD.
         span = min(CLIP_MAX_SECONDS, max(CLIP_MIN_SECONDS, 24.0))
         if duration <= 90:
             starts = [0.0]
@@ -387,18 +388,107 @@ def section_download_bounds(start: float, end: float, duration: float | None = N
     return (round(pad_start, 2), round(pad_end, 2))
 
 
-def playful_title(caption_text: str = "", index: int = 0) -> str:
+def _clean_title_source(text: str) -> str:
+    cleaned = re.sub(r"https?://\S+", " ", text or "")
+    cleaned = re.sub(r"[#@]", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -_|")
+    return cleaned
+
+
+def _title_stem(text: str) -> str:
+    words = re.findall(r"[A-Za-z0-9']+", _clean_title_source(text))
+    filler = {"the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "with"}
+    kept = [word for word in words if word.lower() not in filler] or words
+    snippet = " ".join(kept[:7]).strip()
+    if not snippet:
+        return ""
+    return snippet[0].upper() + snippet[1:]
+
+
+def _is_example_title(text: str) -> bool:
+    stem = re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+    return any(example in stem for example in EXAMPLE_TITLE_STEMS)
+
+
+def speech_word_count(text: str) -> int:
+    return len(re.findall(r"[A-Za-z0-9']+", text or ""))
+
+
+def window_caption_text(cues: list[dict] | None, start: float, end: float) -> str:
+    parts = []
+    for cue in cues or []:
+        try:
+            cue_start = float(cue.get("start", 0))
+            cue_end = float(cue.get("end", cue_start))
+        except (TypeError, ValueError):
+            continue
+        if cue_end <= start or cue_start >= end:
+            continue
+        text = str(cue.get("text") or "").strip()
+        if text:
+            parts.append(text)
+    return " ".join(parts).strip()
+
+
+def section_is_weak(text: str) -> bool:
+    words = speech_word_count(text)
+    compact = re.sub(r"[^A-Za-z0-9']+", "", text or "")
+    return words < 4 or len(compact) < 12
+
+
+def moment_is_visually_strong(moment: dict | None) -> bool:
+    if not moment:
+        return False
+    if moment.get("reason") == "heatmap" and float(moment.get("score") or 0) >= 3.4:
+        return True
+    return False
+
+
+def chapter_title_for_window(chapters: list[dict] | None, start: float, end: float) -> str:
+    mid = (float(start) + float(end)) / 2
+    for chapter in chapters or []:
+        try:
+            chapter_start = float(chapter.get("start_time", chapter.get("start", 0)))
+            chapter_end = float(chapter.get("end_time", chapter.get("end", chapter_start)))
+        except (TypeError, ValueError):
+            continue
+        if chapter_start <= mid <= chapter_end:
+            return str(chapter.get("title") or "").strip()
+    return ""
+
+
+def playful_title(
+    caption_text: str = "",
+    index: int = 0,
+    *,
+    video_title: str = "",
+    chapter_title: str = "",
+    used: set[str] | None = None,
+) -> str:
+    """Build a per-clip title from that clip's speech, chapter, or source title."""
     emoji_a = PLAYFUL_EMOJIS[index % len(PLAYFUL_EMOJIS)]
     emoji_b = PLAYFUL_EMOJIS[(index + 1) % len(PLAYFUL_EMOJIS)]
-    words = re.findall(r"[A-Za-z0-9']+", caption_text or "")
-    snippet = " ".join(words[:6]).strip()
-    if 8 <= len(snippet) <= 32:
-        base = snippet[0].upper() + snippet[1:]
-    else:
-        base = PLAYFUL_TITLES[index % len(PLAYFUL_TITLES)]
+    used_stems = {re.sub(r"[^a-z0-9]+", " ", item.lower()).strip() for item in (used or set())}
+
+    sources = []
+    if caption_text and not section_is_weak(caption_text):
+        sources.append(caption_text)
+    sources.extend([chapter_title, video_title])
+    for source in sources:
+        stem = _title_stem(source)
+        if not stem or _is_example_title(stem):
+            continue
+        key = re.sub(r"[^a-z0-9]+", " ", stem.lower()).strip()
+        if key in used_stems:
+            continue
+        if index % 2 == 0:
+            return f"{stem} {emoji_a}"
+        return f"{stem} {emoji_a}{emoji_b}"
+
+    fallback = _title_stem(video_title) or "Speed clip"
     if index % 2 == 0:
-        return f"{base} {emoji_a}"
-    return f"{base} {emoji_a}{emoji_b}"
+        return f"{fallback} {emoji_a}"
+    return f"{fallback} {emoji_a}{emoji_b}"
 
 
 def tiktok_caption(title: str) -> str:

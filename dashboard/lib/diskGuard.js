@@ -70,6 +70,14 @@ function shouldPauseForStorage(usage, { paused = false, minFree = minFreeBytes()
   return usage.freeBytes < minFree;
 }
 
+function currentPauseReason(usage, { pausedForStorage = false, pauseReason = null } = {}) {
+  if (!pausedForStorage) return null;
+  if (usage && usage.ok && Number.isFinite(usage.freeBytes)) {
+    return `only ${usage.freeBytes} bytes free`;
+  }
+  return pauseReason || 'low disk space';
+}
+
 function healthDiskPayload(usage, { pausedForStorage = false, pauseReason = null } = {}) {
   return {
     disk: {
@@ -82,7 +90,7 @@ function healthDiskPayload(usage, { pausedForStorage = false, pauseReason = null
       resumeFreeBytes: resumeFreeBytes(),
     },
     pausedForStorage: !!pausedForStorage,
-    pauseReason: pausedForStorage ? (pauseReason || 'low disk space') : null,
+    pauseReason: currentPauseReason(usage, { pausedForStorage, pauseReason }),
   };
 }
 
@@ -96,5 +104,6 @@ module.exports = {
   isStoragePauseError,
   diskUsage,
   shouldPauseForStorage,
+  currentPauseReason,
   healthDiskPayload,
 };

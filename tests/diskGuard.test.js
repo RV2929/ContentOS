@@ -41,9 +41,20 @@ describe('diskGuard', () => {
 
   it('builds a health payload without flipping ok', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'contentos-disk-'));
-    const payload = healthDiskPayload(diskUsage(dir), { pausedForStorage: true, pauseReason: 'low disk space' });
+    const usage = diskUsage(dir);
+    const payload = healthDiskPayload(usage, { pausedForStorage: true, pauseReason: 'low disk space' });
     assert.equal(payload.pausedForStorage, true);
-    assert.equal(payload.pauseReason, 'low disk space');
+    assert.equal(payload.pauseReason, `only ${usage.freeBytes} bytes free`);
     assert.equal(payload.disk.path, dir);
+  });
+
+  it('clears a stale pauseReason after storage recovers', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'contentos-disk-'));
+    const payload = healthDiskPayload(diskUsage(dir), {
+      pausedForStorage: false,
+      pauseReason: 'only 12 bytes free',
+    });
+    assert.equal(payload.pausedForStorage, false);
+    assert.equal(payload.pauseReason, null);
   });
 });
