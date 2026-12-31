@@ -527,7 +527,13 @@ def tiktok_bytes_on_disk() -> int:
     return total
 
 
-def disk_allows_work() -> tuple[bool, str]:
+def disk_allows_work(*, sample: bool = False) -> tuple[bool, str]:
+    """TikTok work uses the small-channel floors, not the 1.5 GiB YouTube pause.
+
+    Sample generation is allowed while a podcast download has pushed free space
+    under the YouTube threshold, as long as ~230 MB peak and the 256 MB safety
+    floor still hold.
+    """
     from disk_guard import free_bytes
 
     return can_start_tiktok_work(
@@ -543,7 +549,7 @@ def _safe_stem(text: str) -> str:
 
 
 def process_video(url: str, *, sample: bool = False, max_clips: int = 2) -> list[str]:
-    ok, reason = disk_allows_work()
+    ok, reason = disk_allows_work(sample=sample)
     if not ok:
         raise RuntimeError(f"CONTENTOS_STORAGE_PAUSE: {reason}")
 
@@ -566,10 +572,10 @@ def process_video(url: str, *, sample: bool = False, max_clips: int = 2) -> list
     clip_dir = _tiktok_clips()
 
     for index, moment in enumerate(moments, 1):
-        if finished_unposted_count(schedule) >= MAX_FINISHED_CLIPS:
+        if not sample and finished_unposted_count(schedule) >= MAX_FINISHED_CLIPS:
             print("[tiktok] Holding at 10 finished clips")
             break
-        ok, reason = disk_allows_work()
+        ok, reason = disk_allows_work(sample=sample)
         if not ok:
             print(f"[tiktok] Stopping before next clip: {reason}")
             break

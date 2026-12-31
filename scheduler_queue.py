@@ -1,7 +1,8 @@
 """
 Per-channel daily posting queue.
 
-Caps each channel (podcast, minddecoded, founders) at DAILY_CAP_YT YouTube uploads
+Caps each channel (podcast, minddecoded, founders) at the configured YouTube
+upload cap (default 10, matching YouTube's typical per-channel daily limit)
 and DAILY_CAP_IG Instagram/Buffer posts per calendar day (system local time),
 spread evenly across the full 24 hours. When a day fills up, overflow rolls to
 the next day, then the next, etc. — first-in-first-out across whatever order
@@ -30,12 +31,21 @@ def _positive_int_env(*names: str, default: int) -> int:
     return default
 
 
-def daily_cap_yt() -> int:
-    """YouTube uploads per channel per day. Default 20; override with env."""
-    return _positive_int_env("YT_DAILY_CAP", "DAILY_UPLOAD_CAP", "DAILY_CAP_YT", default=20)
+def daily_cap_yt(channel: str | None = None) -> int:
+    """YouTube uploads per channel per day. Default 10; override with env.
+
+    Per-channel vars win: YT_DAILY_CAP_PODCAST, YT_DAILY_CAP_MINDDECODED,
+    YT_DAILY_CAP_FOUNDERS. Otherwise YT_DAILY_CAP / DAILY_UPLOAD_CAP / DAILY_CAP_YT.
+    """
+    if channel:
+        key = normalize_channel(channel).upper()
+        per_channel = _positive_int_env(f"YT_DAILY_CAP_{key}", default=0)
+        if per_channel:
+            return per_channel
+    return _positive_int_env("YT_DAILY_CAP", "DAILY_UPLOAD_CAP", "DAILY_CAP_YT", default=10)
 
 
-DAILY_CAP_YT = daily_cap_yt()   # YouTube uploads per channel per day (72-min spacing at 20)
+DAILY_CAP_YT = daily_cap_yt()   # YouTube uploads per channel per day (144-min spacing at 10)
 DAILY_CAP_IG = 20   # Instagram/Buffer posts per channel per day (72-min spacing)
 DAILY_CAP = DAILY_CAP_YT  # default used by allocate_slots() and reslot_backlog.py
 
@@ -70,10 +80,12 @@ def _local_zone() -> datetime.tzinfo:
         return datetime.datetime.now().astimezone().tzinfo
 
 
-def _slot_datetime(day: datetime.date, slot_index: int, tz: datetime.tzinfo) -> datetime.datetime:
+def _slot_datetime(
+    day: datetime.date, slot_index: int, tz: datetime.tzinfo, cap: int | None = None,
+) -> datetime.datetime:
     """The local datetime for the Nth (0-based) posting slot of a given day,
     evenly spaced across the full 24 hours."""
-    cap = max(daily_cap_yt(), 1)
+    cap = max(cap if cap is not None else daily_cap_yt(), 1)
     total_minutes = int(slot_index * (24 * 60) / cap)
     hour, minute = divmod(total_minutes, 60)
     return datetime.datetime(day.year, day.month, day.day, hour, minute, tzinfo=tz)
@@ -97,7 +109,7 @@ def allocate_slots(
     now = (now or datetime.datetime.now(tz)).astimezone(tz)
     channel = normalize_channel(channel)
     reassigning = set(filenames)
-    cap = daily_cap_yt()
+    cap = daily_cap_yt(channel)
 
     # How many posts are already committed to each day for this channel,
     # from entries we are NOT re-slotting right now.
@@ -140,7 +152,7 @@ def allocate_slots(
             for idx in range(cap):
                 if idx in claimed:
                     continue
-                candidate = _slot_datetime(day, idx, tz)
+                candidate = _slot_datetime(day, idx, tz, cap)
                 if day == now.date() and candidate <= now:
                     claimed.add(idx)  # slot time already elapsed today — unusable
                     continue

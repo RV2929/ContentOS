@@ -71,6 +71,11 @@ describe('tiktok warmup and disk', () => {
       tiktokBytes: 200 * 1024 * 1024,
       finishedUnposted: 1,
     }).ok, false);
+    assert.equal(canStartTiktokWork({
+      freeBytes: Math.floor(1.2 * 1024 * 1024 * 1024),
+      tiktokBytes: 10 * 1024 * 1024,
+      finishedUnposted: 0,
+    }).ok, true);
   });
 
   it('deletes TikTok clips only after confirmed publication', () => {

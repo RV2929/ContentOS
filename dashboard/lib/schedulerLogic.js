@@ -1,10 +1,17 @@
 'use strict';
 
+const {
+  DEFAULT_CHANNEL_UPLOAD_CAP,
+  configuredChannelCap,
+  classifyYoutubeUploadError,
+  isQuotaOrLimitFailure,
+} = require('./youtubeUploadPolicy');
+
 const MAX_UPLOAD_RETRIES = 5;
 const BASE_BACKOFF_MS = 30 * 1000;
 const MAX_BACKOFF_MS = 30 * 60 * 1000;
 const LEGACY_FALLBACK_ACCOUNT_ID = 'yt-1';
-const DEFAULT_DAILY_CAP_YT = 20;
+const DEFAULT_DAILY_CAP_YT = DEFAULT_CHANNEL_UPLOAD_CAP;
 const DEFAULT_DAILY_CAP_IG = 20;
 
 function positiveIntFromEnv(names, fallback) {
@@ -17,8 +24,8 @@ function positiveIntFromEnv(names, fallback) {
   return fallback;
 }
 
-function dailyYoutubeCap() {
-  return positiveIntFromEnv(['YT_DAILY_CAP', 'DAILY_UPLOAD_CAP', 'DAILY_CAP_YT'], DEFAULT_DAILY_CAP_YT);
+function dailyYoutubeCap(channel) {
+  return configuredChannelCap(channel || 'podcast');
 }
 
 function dailyInstagramCap() {
@@ -79,17 +86,11 @@ function errorText(err) {
 }
 
 function classifyUploadError(err) {
-  const blob = errorText(err);
-  if (/invalid_grant/i.test(blob)) return 'auth';
-  if (/exceeded the number of videos they may upload/i.test(blob)) return 'quota';
-  if (
-    /EPIPE|ECONNRESET|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED|socket hang up|network|timed? ?out|EHOSTUNREACH|ENETUNREACH|\b502\b|\b503\b|\b429\b/i.test(
-      blob,
-    )
-  ) {
-    return 'transient';
-  }
-  return 'fatal';
+  const kind = classifyYoutubeUploadError(err);
+  // Keep the historical "quota" label for channel upload limits so older
+  // callers still treat that case as a deferral rather than a fatal error.
+  if (kind === 'channel_limit') return 'quota';
+  return kind;
 }
 
 function nextBackoffMs(retryCount) {
@@ -144,6 +145,11 @@ function deferChannelUntilTomorrow(schedule, channel, now = new Date()) {
 }
 
 function applyTransientRetry(entry, message, now = new Date()) {
+  if (isQuotaOrLimitFailure({ error: message, errorKind: entry && entry.errorKind, errorReason: entry && entry.errorReason })) {
+    entry.status = 'pending';
+    entry.error = String(message || '').slice(0, 500);
+    return 'retry';
+  }
   const retryCount = entry.retryCount || 0;
   if (retryCount >= MAX_UPLOAD_RETRIES) {
     entry.status = 'failed';
@@ -212,6 +218,7 @@ module.exports = {
   accountIdForChannel,
   resolveAccountIdForChannel,
   classifyUploadError,
+  isQuotaOrLimitFailure,
   nextBackoffMs,
   recoverStuckSchedule,
   deferChannelUntilTomorrow,

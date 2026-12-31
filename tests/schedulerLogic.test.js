@@ -31,6 +31,13 @@ describe('classifyUploadError', () => {
       classifyUploadError({ message: 'The user has exceeded the number of videos they may upload.' }),
       'quota',
     );
+    assert.equal(
+      classifyUploadError({
+        code: 403,
+        errors: [{ reason: 'quotaExceeded', message: "Quota exceeded for quota metric 'Video Uploads' and limit 'Video Uploads per day'" }],
+      }),
+      'project_quota',
+    );
     assert.equal(classifyUploadError({ message: 'invalid_grant' }), 'auth');
   });
 });
@@ -135,17 +142,19 @@ describe('channel routing', () => {
 });
 
 describe('daily YouTube cap', () => {
-  it('defaults to 20 uploads per channel per day', () => {
+  it('defaults to 10 uploads per channel per day', () => {
     const previous = {
       YT_DAILY_CAP: process.env.YT_DAILY_CAP,
       DAILY_UPLOAD_CAP: process.env.DAILY_UPLOAD_CAP,
       DAILY_CAP_YT: process.env.DAILY_CAP_YT,
+      YT_DAILY_CAP_PODCAST: process.env.YT_DAILY_CAP_PODCAST,
     };
     delete process.env.YT_DAILY_CAP;
     delete process.env.DAILY_UPLOAD_CAP;
     delete process.env.DAILY_CAP_YT;
+    delete process.env.YT_DAILY_CAP_PODCAST;
     try {
-      assert.equal(dailyYoutubeCap(), 20);
+      assert.equal(dailyYoutubeCap(), 10);
     } finally {
       for (const [key, value] of Object.entries(previous)) {
         if (value == null) delete process.env[key];

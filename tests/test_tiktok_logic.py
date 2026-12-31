@@ -101,6 +101,13 @@ def test_disk_budget_never_deletes_unposted_and_caps_peak():
     )
     assert floor is False
     assert "floor" in floor_reason
+    # A podcast download can leave ~1.2 GB free, below the 1.5 GB YouTube pause.
+    below_youtube_pause, _ = can_start_tiktok_work(
+        free_bytes=int(1.2 * 1024 * 1024 * 1024),
+        tiktok_bytes=10 * 1024 * 1024,
+        finished_unposted=0,
+    )
+    assert below_youtube_pause is True
 
 
 def test_pick_moments_uses_heatmap_and_stays_short():

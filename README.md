@@ -49,7 +49,9 @@ cd dashboard && npm start
 | `YT_POT_PROVIDER_URL` | Alias for `BGUTIL_POT_URL` |
 | `YT_PLAYER_CLIENT` | Optional comma-separated yt-dlp YouTube player clients |
 | `DELETE_SOURCE_AFTER_CLIP` | `1` (default) deletes the source download after clipping, including failed, partial, and interrupted downloads |
-| `YT_DAILY_CAP` / `DAILY_UPLOAD_CAP` | YouTube uploads per channel per day. Default `20` |
+| `YT_DAILY_CAP` / `DAILY_UPLOAD_CAP` | YouTube uploads per channel per rolling 24 hours. Default `10` |
+| `YT_DAILY_CAP_PODCAST` / `YT_DAILY_CAP_MINDDECODED` / `YT_DAILY_CAP_FOUNDERS` | Optional per-channel YouTube caps. Override the shared default when a channel's real limit differs |
+| `YT_PROJECT_DAILY_CAP` | Shared Google Cloud `videos.insert` attempts per Pacific day. Default `100` |
 | `DELETE_CLIPS_AFTER_UPLOAD` | `1` (default) deletes a clip `.mp4` after every enabled platform succeeds. Instagram is required only when `IG_USER_ID` and `IG_ACCESS_TOKEN` are set |
 | `CLEANUP_HOLD_MS` | Extra delay before clip deletion. Default `0` |
 | `DISK_MIN_FREE_BYTES` / `DISK_RESUME_FREE_BYTES` | Pause new downloads/rendering below the free-space floor (default 1.5 GiB) and resume after the higher watermark (default 1.75 GiB). Queued URLs stay queued |
@@ -81,7 +83,18 @@ Do **not** treat this README as a production deploy. Use it when you are ready t
 3. Set the env vars above. Railway provides `RAILWAY_PUBLIC_DOMAIN`; `start.sh` turns that into `VIDEO_BASE_URL=https://<domain>` so Instagram can fetch clips with no tunnel.
 4. Put YouTube tokens and Instagram credentials in Railway variables, not in git.
 
-The volume keeps clips, downloads, and schedule state across deploys. Source videos and leftover partial downloads are deleted as soon as they are no longer needed, and rendered clips are deleted after successful uploads. If free space is low, the worker keeps the URL queue intact, pauses downloading/rendering, and resumes automatically after posting frees space. `/api/health` reports disk usage and whether processing is paused for storage. The process still starts when the volume is full so posting and cleanup can recover.
+The volume keeps clips, downloads, and schedule state across deploys. Source videos and leftover partial downloads are deleted as soon as they are no longer needed, and rendered clips are deleted after successful uploads. If free space is low, the worker keeps the URL queue intact, pauses downloading/rendering, and resumes automatically after posting frees space. `/api/health` reports disk usage, whether processing is paused for storage, and YouTube pause state for the shared project quota and each channel. The process still starts when the volume is full so posting and cleanup can recover.
+
+## YouTube upload pacing
+
+All three channels share one Google Cloud project. The scheduler uploads **one video at a time**, rotates Clipperz29 → MindDecoded29 → Founders29x, and spaces each channel across a rolling 24 hours (about every 144 minutes at the default cap of 10).
+
+- `uploadLimitExceeded` pauses **that channel only**. Remaining clips stay pending. After a cooldown the scheduler probes with a single upload.
+- `quotaExceeded` pauses **every channel** until just after the next midnight in `America/Los_Angeles`.
+- Quota and channel-limit errors never mark a clip permanently failed. Original YouTube messages, reasons, and codes are saved on the schedule entry.
+- Only genuine network and rate-limit errors retry with backoff.
+
+On boot, leftover `quotaDeferred` clips are respread instead of waiting for 00:05 GMT, and clips that failed only because of quota or upload limits return to `pending`.
 
 ## Instagram Reels
 
@@ -114,6 +127,8 @@ Generate three review clips without posting:
 ```bash
 python3 tiktok_speed.py --samples 3
 ```
+
+Sample generation uses the TikTok disk floors, not the 1.5 GiB YouTube pause. It can run while a podcast download has left about 1.2 GiB free, as long as the ~230 MB peak and 256 MB safety floor still hold.
 
 Connect Zernio on the free tier (2 accounts included):
 
