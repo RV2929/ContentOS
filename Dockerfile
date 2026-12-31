@@ -45,7 +45,7 @@ RUN cd /app/dashboard && npm install --omit=dev
 
 COPY . /app
 RUN chmod +x /app/run.sh /app/start.sh /app/retry_failed_youtube.sh /app/retry_failed_instagram.sh \
-    && mkdir -p /data/clips/podcast /data/clips/football /data/clips/streamers /data/downloads \
+    && mkdir -p /data/clips/podcast /data/clips/football /data/clips/streamers /data/clips/tiktok /data/downloads /data/downloads/tiktok \
         /app/dashboard/public/thumbnails
 
 EXPOSE 3000

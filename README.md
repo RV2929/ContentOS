@@ -11,7 +11,7 @@ ContentOS turns a YouTube URL into vertical clips, schedules them, and posts to 
 5. Cut 9:16 clips, burn captions, write titles
 6. Scheduler uploads due clips to YouTube and publishes Instagram Reels through Meta's Graph API
 
-Channels: `podcast` → Clipperz29, `minddecoded` → MindDecoded29, `founders` → Founders29x. Legacy keys `football` and `streamers` still route to MindDecoded29 and Founders29x.
+Channels: `podcast` → Clipperz29, `minddecoded` → MindDecoded29, `founders` → Founders29x. Legacy keys `football` and `streamers` still route to MindDecoded29 and Founders29x. `tiktok` is a separate @yteditsss_ channel for IShowSpeed clips and never posts to YouTube or Instagram.
 
 ## Local run
 
@@ -66,6 +66,11 @@ cd dashboard && npm start
 | `GITHUB_TOKEN` | Vercel dashboard token for reading a private GitHub repo |
 | `SYNC_TO_GITHUB` | `1` (default) lets the worker commit dashboard JSON. Set `0` to disable git sync |
 | `CONTENTOS_PYTHON` | Python interpreter for the pipeline and posters |
+| `TIKTOK_CHANNEL_ENABLED` | `1` starts automatic Speed discovery and clip generation. Default off |
+| `TIKTOK_PUBLISH_ENABLED` | `1` allows Zernio publishing. Default off |
+| `TIKTOK_HANDLE` | Locked TikTok handle. Default `yteditsss_` |
+| `ZERNIO_API_KEY` | Zernio API key (`sk_…`) |
+| `ZERNIO_TIKTOK_ACCOUNT_ID` | Optional Zernio account id. Publishing still verifies the handle |
 
 Local credential files (`yt-credentials.json`, `yt-tokens-<accountId>.json`) still work when the matching env vars are unset.
 
@@ -107,7 +112,32 @@ Instagram posting is independent of YouTube. A failed or in-flight YouTube uploa
 
 `POST /api/queue` with `{ "url", "channel", "skipCaptions" }` rejects duplicate YouTube IDs that are already queued or processed. Failed items can be submitted again.
 
-The worker still runs one job at a time. When several channels are waiting, it rotates Clipperz29 → MindDecoded29 → Founders29x so a long podcast does not starve the other channels. If a job is killed by a signal (`exited null (signal SIGKILL)` and similar), the queue records the signal and retries that item once.
+The worker still runs one job at a time. When several channels are waiting, it rotates Clipperz29 → MindDecoded29 → Founders29x → @yteditsss_ so a long podcast does not starve the other channels. If a job is killed by a signal (`exited null (signal SIGKILL)` and similar), the queue records the signal and retries that item once.
+
+## TikTok Speed channel
+
+The `@yteditsss_` channel clips only finished videos from IShowSpeed's own YouTube channels (`UCWsDFcIhY2DBi3GB5uykGXA`, `UC2bW_AY9BlbYLGJSXAbjS4Q`, `UCd09ztChTkJ9dlY6RLawSog`). It reads heatmap, chapter, and caption metadata, then downloads short sections only. Clips are 15–35 seconds, vertical, with a white title box, colour emoji, and bold captions. There is no Clipperz watermark. Captions credit IShowSpeed.
+
+Publishing goes through Zernio and stays locked to `@yteditsss_`. The worker re-reads the connected account before every post and fails closed on a mismatch. Warmup uses Europe/London time: days 1–3 post 3/day, days 4–7 post 4/day, days 8–10 post 6/day, days 11–14 post 8/day, then 10/day. Missed slots are skipped.
+
+This channel keeps at most 10 finished clips and aims to stay under about 230 MB peak. Unposted clips are never deleted. Posted clips are deleted only after Zernio reports a confirmed publication. When the YouTube pipeline is paused for disk, TikTok work can still run if the small-channel floors hold.
+
+Generate three review clips without posting:
+
+```bash
+python3 tiktok_speed.py --samples 3
+```
+
+Sample generation uses the TikTok disk floors, not the 1.5 GiB YouTube pause. It can run while a podcast download has left about 1.2 GiB free, as long as the ~230 MB peak and 256 MB safety floor still hold.
+
+Connect Zernio on the free tier (2 accounts included):
+
+1. Create a Zernio account and an API key.
+2. Connect only the TikTok account `@yteditsss_`.
+3. Set `ZERNIO_API_KEY`, `TIKTOK_HANDLE=yteditsss_`, and optionally `ZERNIO_TIKTOK_ACCOUNT_ID`.
+4. Leave `TIKTOK_PUBLISH_ENABLED` unset until the sample clips look right.
+5. Set `TIKTOK_CHANNEL_ENABLED=1` to start discovery.
+6. Set `TIKTOK_PUBLISH_ENABLED=1` only when you want live posts.
 
 ## Captions
 

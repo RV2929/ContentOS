@@ -2,7 +2,7 @@
 
 const { normalizeChannel } = require('./schedulerLogic');
 
-const CHANNEL_ORDER = ['podcast', 'minddecoded', 'founders'];
+const CHANNEL_ORDER = ['podcast', 'minddecoded', 'founders', 'tiktok'];
 
 /**
  * Pick the next queued job, rotating across channels when more than one

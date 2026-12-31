@@ -26,7 +26,7 @@ SOUNDS_DIR = os.path.join(os.path.dirname(__file__), "sounds")
 
 
 def clips_dir_for(channel: str = "podcast") -> str:
-    """clips/<channel>/ — keeps Clipperz29, MindDecoded29, and Founders29x output separate."""
+    """clips/<channel>/ — keeps Clipperz29, MindDecoded29, Founders29x, and TikTok output separate."""
     from scheduler_queue import normalize_channel
     return os.path.join(CLIPS_DIR, normalize_channel(channel))
 

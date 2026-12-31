@@ -58,13 +58,16 @@ ACTIVE_STATUSES = ("pending", "uploading", "done")
 def normalize_channel(channel: str | None) -> str:
     """Mirror dashboard/lib/schedulerLogic.js normalizeChannel().
 
-    Canonical keys are podcast / minddecoded / founders. Legacy football and
-    streamers aliases still map onto MindDecoded29 and Founders29x.
+    Canonical keys are podcast / minddecoded / founders / tiktok. Legacy
+    football and streamers aliases still map onto MindDecoded29 and Founders29x.
+    TikTok aliases stay on the TikTok channel and never fall back to podcast.
     """
     if channel in ("minddecoded", "football"):
         return "minddecoded"
     if channel in ("founders", "streamers"):
         return "founders"
+    if channel in ("tiktok", "yteditsss", "yteditsss_", "speed"):
+        return "tiktok"
     return "podcast"
 
 

@@ -39,6 +39,8 @@ def main() -> None:
         if entry.get("status") != "pending":
             continue
         channel = normalize_channel(entry.get("channel"))
+        if channel == "tiktok":
+            continue
         pending_by_channel.setdefault(channel, []).append(filename)
 
     if not pending_by_channel:

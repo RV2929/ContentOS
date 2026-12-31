@@ -170,6 +170,23 @@ describe('fair sequential picking', () => {
     assert.equal(third.channel, 'founders');
   });
 
+  it('never picks TikTok Speed clips for YouTube upload', () => {
+    const state = emptyUploadState();
+    const schedule = {
+      'speed.mp4': { status: 'pending', channel: 'tiktok', scheduledAt: '2026-12-31T08:00:00Z' },
+      'pod.mp4': { status: 'pending', channel: 'podcast', scheduledAt: '2026-12-31T08:00:00Z' },
+    };
+    const picked = pickNextYoutubeUpload(schedule, state, new Date('2026-12-31T09:00:00Z'));
+    assert.equal(picked.filename, 'pod.mp4');
+    assert.equal(picked.channel, 'podcast');
+    const onlySpeed = pickNextYoutubeUpload(
+      { 'speed.mp4': schedule['speed.mp4'] },
+      emptyUploadState(),
+      new Date('2026-12-31T09:00:00Z'),
+    );
+    assert.equal(onlySpeed, null);
+  });
+
   it('spaces a channel instead of posting the next overdue clip immediately', () => {
     const state = emptyUploadState();
     const schedule = {

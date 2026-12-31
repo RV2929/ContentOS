@@ -14,9 +14,15 @@ const ROLLING_WINDOW_MS = 24 * 60 * 60 * 1000;
 const YOUTUBE_SCHEDULE_VERSION = 2;
 const UPLOAD_STATE_FILENAME = 'youtube-upload-state.json';
 
+function isTiktokChannel(channel) {
+  if (!channel) return false;
+  return ['tiktok', 'yteditsss', 'yteditsss_', 'speed'].includes(String(channel).trim().toLowerCase());
+}
+
 function normalizeChannel(channel) {
   if (channel === 'minddecoded' || channel === 'football') return 'minddecoded';
   if (channel === 'founders' || channel === 'streamers') return 'founders';
+  if (isTiktokChannel(channel)) return 'tiktok';
   return 'podcast';
 }
 
@@ -350,6 +356,7 @@ function successfulUploadsInWindow(schedule, channel, now = new Date(), windowMs
   const stamps = [];
   for (const entry of Object.values(schedule || {})) {
     if (!entry || typeof entry !== 'object') continue;
+    if (isTiktokChannel(entry.channel)) continue;
     if (normalizeChannel(entry.channel) !== target) continue;
     if (entry.status !== 'done') continue;
     const ts = parseTime(entry.ytDoneAt || entry.uploadStartedAt);
@@ -457,6 +464,7 @@ function channelReadyForProbe(state, channel, now = new Date()) {
 
 function clipIsDue(entry, now = new Date()) {
   if (!entry || entry.status !== 'pending') return false;
+  if (isTiktokChannel(entry.channel)) return false;
   if (entry.scheduledAt && new Date(entry.scheduledAt) > now) return false;
   if (entry.retryAt && new Date(entry.retryAt) > now) return false;
   return true;
@@ -531,6 +539,7 @@ function reviveQuotaFailures(schedule) {
   let revived = 0;
   for (const entry of Object.values(schedule || {})) {
     if (!entry || entry.status !== 'failed') continue;
+    if (isTiktokChannel(entry.channel)) continue;
     if (!isQuotaOrLimitFailure(entry)) continue;
     entry.status = 'pending';
     entry.quotaDeferred = true;
@@ -553,7 +562,7 @@ function reschedulePendingUploads(schedule, state, now = new Date(), { allPendin
   let moved = 0;
   for (const channel of CHANNELS) {
     const pending = Object.entries(schedule || {})
-      .filter(([, entry]) => entry && entry.status === 'pending' && normalizeChannel(entry.channel) === channel)
+      .filter(([, entry]) => entry && entry.status === 'pending' && !isTiktokChannel(entry.channel) && normalizeChannel(entry.channel) === channel)
       .filter(([, entry]) => allPending || isLegacyQuotaDeferral(entry))
       .sort((a, b) => {
         const aAt = a[1].scheduledAt || '';
@@ -637,6 +646,7 @@ function healthYoutubePayload(state, schedule, now = new Date()) {
 module.exports = {
   PACIFIC_TZ,
   CHANNELS,
+  isTiktokChannel,
   DEFAULT_CHANNEL_UPLOAD_CAP,
   DEFAULT_PROJECT_UPLOAD_CAP,
   CHANNEL_PROBE_INITIAL_MS,

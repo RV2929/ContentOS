@@ -16,8 +16,8 @@ fi
 # leftover download cleanup are best-effort so Node can still listen.
 mkdir -p "$DATA_DIR" \
   "$CLIPS_BASE_DIR/podcast" "$CLIPS_BASE_DIR/minddecoded" "$CLIPS_BASE_DIR/founders" \
-  "$CLIPS_BASE_DIR/football" "$CLIPS_BASE_DIR/streamers" \
-  "$DOWNLOADS_DIR" \
+  "$CLIPS_BASE_DIR/football" "$CLIPS_BASE_DIR/streamers" "$CLIPS_BASE_DIR/tiktok" \
+  "$DOWNLOADS_DIR" "$DOWNLOADS_DIR/tiktok" \
   "$ROOT/dashboard/public/thumbnails" || true
 
 # Source downloads are unused at boot. Removing leftovers, including partial

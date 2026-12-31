@@ -28,6 +28,7 @@ CHANNEL_HASHTAGS = {
     "founders":    ["#founders", "#startup", "#entrepreneur", "#viral", "#fyp"],
     "football":    ["#football", "#soccer", "#footballclips", "#viral", "#fyp"],
     "streamers":   ["#kick", "#streamer", "#gaming", "#twitch", "#viral", "#fyp"],
+    "tiktok":      ["#IShowSpeed", "#Speed", "#fyp"],
 }
 
 # ── Step checks ──────────────────────────────────────────────────────────────
@@ -91,6 +92,12 @@ def run(url: str, model_size: str = "base", channel: str = "podcast", skip_capti
                     legacy "football" / "streamers" aliases still work) —
                     tags the resulting schedule entries so uploads route to the right account
     """
+    from scheduler_queue import normalize_channel
+    if normalize_channel(channel) == "tiktok":
+        raise RuntimeError(
+            "TikTok Speed clips use tiktok_speed.py and never enter the YouTube/podcast pipeline"
+        )
+
     _check_api_key()
     total_start = time.time()
     video_path = None
@@ -189,7 +196,7 @@ def _sync_to_github(label: str = "update") -> None:
         # Clips live in clips/podcast/, clips/minddecoded/, and clips/founders/.
         # Legacy football/streamers folders and the flat clips/ dir are still scanned.
         mp4_paths = []
-        for sub in ("podcast", "minddecoded", "founders", "football", "streamers", "."):
+        for sub in ("podcast", "minddecoded", "founders", "football", "streamers", "tiktok", "."):
             d = clips_dir / sub if sub != "." else clips_dir
             if d.exists():
                 mp4_paths.extend(d.glob("*.mp4"))

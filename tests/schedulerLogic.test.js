@@ -13,6 +13,7 @@ const {
   shouldDeleteClip,
   normalizeChannel,
   accountIdForChannel,
+  isTiktokChannel,
   DEFAULT_YOUTUBE_ACCOUNTS,
   dailyYoutubeCap,
 } = require('../dashboard/lib/schedulerLogic');
@@ -110,6 +111,8 @@ describe('channel routing', () => {
     assert.equal(normalizeChannel('founders'), 'founders');
     assert.equal(normalizeChannel('streamers'), 'founders');
     assert.equal(normalizeChannel('unknown'), 'podcast');
+    assert.equal(normalizeChannel('tiktok'), 'tiktok');
+    assert.equal(accountIdForChannel('tiktok'), null);
   });
 
   it('maps each channel onto the matching rebranded YouTube account', () => {
