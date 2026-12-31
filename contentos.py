@@ -365,7 +365,7 @@ def _schedule_clips(
     clip_label: str = "clip", schedule_path: str | None = None,
 ) -> None:
     """Queue clips onto a per-channel daily posting schedule (see
-    scheduler_queue.py): up to DAILY_CAP per calendar day per channel,
+    scheduler_queue.py): up to the per-channel YouTube cap per calendar day,
     spread across the posting window, FIFO after whatever's already queued.
 
     clip_label must match whatever process_clips() was called with, so the

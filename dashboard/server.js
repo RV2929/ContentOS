@@ -23,16 +23,32 @@ const {
   resolveAccountIdForChannel,
   classifyUploadError,
   recoverStuckSchedule,
-  deferChannelUntilTomorrow,
   applyTransientRetry,
   shouldDeleteClip,
   instagramReady,
   CHANNEL_CLIP_FOLDERS,
   DEFAULT_YOUTUBE_ACCOUNTS,
   LEGACY_FALLBACK_ACCOUNT_ID,
-  dailyYoutubeCap,
   dailyInstagramCap,
 } = require('./lib/schedulerLogic');
+const {
+  UPLOAD_STATE_FILENAME,
+  emptyUploadState,
+  loadUploadState,
+  extractUploadErrorDetails,
+  classifyYoutubeUploadError,
+  applyErrorDetails,
+  pauseProjectForQuota,
+  pauseChannelForLimit,
+  noteChannelSuccess,
+  noteProjectAttempt,
+  projectIsPaused,
+  channelIsPaused,
+  pickNextYoutubeUpload,
+  migrateUploadSchedule,
+  healthYoutubePayload,
+  successfulUploadsInWindow,
+} = require('./lib/youtubeUploadPolicy');
 const {
   diskUsage,
   shouldPauseForStorage,
@@ -145,6 +161,10 @@ const PERFORMANCE_LOG_FILE    = path.join(DATA_DIR, 'performance.log');
 const PERFORMANCE_JSONL_FILE  = path.join(DATA_DIR, 'performance.jsonl');
 const pausedAccounts = new Set();
 let diskCleanupRunning = false;
+const YOUTUBE_UPLOAD_STATE_FILE = path.join(DATA_DIR, UPLOAD_STATE_FILENAME);
+let youtubeUploadState = emptyUploadState();
+let youtubeUploadInFlight = null;
+let schedulerTickRunning = false;
 
 // youtube (full scope) is required for both videos.insert and videos.update (cross-linking)
 const SCOPES = [
@@ -285,10 +305,17 @@ app.get('/api/queue', (req, res) => res.json(loadQueue()));
 app.get('/api/health', (req, res) => {
   const usage = diskUsage(DATA_DIR);
   refreshStoragePause(usage);
+  let youtube = null;
+  try {
+    youtube = healthYoutubePayload(youtubeUploadState, loadSchedule(), new Date());
+  } catch (err) {
+    youtube = { error: err.message };
+  }
   res.json({
     ok: true,
     service: 'ContentOS',
     publicUrl: PUBLIC_URL,
+    youtube,
     ...healthDiskPayload(usage, { pausedForStorage, pauseReason }),
   });
 });
@@ -557,13 +584,40 @@ runStartupDiskRecovery();
   }
 })();
 
+function saveYoutubeUploadState() {
+  try {
+    saveJSON(YOUTUBE_UPLOAD_STATE_FILE, youtubeUploadState);
+  } catch (err) {
+    if (!isNoSpaceError(err)) throw err;
+    pausedForStorage = true;
+    pauseReason = 'low disk space';
+    console.error(`[disk] Could not persist ${UPLOAD_STATE_FILENAME}: ${err.message}`);
+  }
+}
+
+function loadYoutubeUploadState() {
+  youtubeUploadState = loadUploadState(loadJSON(YOUTUBE_UPLOAD_STATE_FILE, null));
+  youtubeUploadState.inFlight = null;
+}
+
 (function recoverStuckScheduleEntries() {
   try {
+    loadYoutubeUploadState();
     const sched = loadSchedule();
     const { changed } = recoverStuckSchedule(sched);
-    if (changed) {
+    const migrated = migrateUploadSchedule(sched, youtubeUploadState, new Date());
+    if (changed || migrated.revived || migrated.moved) {
       saveSchedule(sched);
-      console.log('[scheduler] Reset stuck uploading entries to pending');
+      saveYoutubeUploadState();
+      if (changed) console.log('[scheduler] Reset stuck uploading entries to pending');
+      if (migrated.revived) {
+        console.log(`[scheduler] Restored ${migrated.revived} clip(s) that failed only because of YouTube quota or upload limits`);
+      }
+      if (migrated.moved) {
+        console.log(`[scheduler] Rescheduled ${migrated.moved} pending clip(s) across the day`);
+      }
+    } else {
+      saveYoutubeUploadState();
     }
   } catch (err) {
     console.error(`[scheduler] Startup recovery skipped: ${err.message}`);
@@ -1071,6 +1125,23 @@ app.post('/api/upload/youtube', (req, res) => {
   const filePath = resolveClipPath(filename);
   if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'Clip not found' });
   if (!tokensForAccount(accountId).tokens) return res.status(401).json({ error: 'That YouTube account is not connected' });
+  if (youtubeUploadInFlight) {
+    return res.status(409).json({ error: 'Another YouTube upload is already in progress', inFlight: youtubeUploadInFlight });
+  }
+  const schedule = loadSchedule();
+  const channel = normalizeChannel((schedule[filename] && schedule[filename].channel) || 'podcast');
+  if (projectIsPaused(youtubeUploadState, new Date())) {
+    return res.status(429).json({
+      error: 'YouTube project upload quota is paused until the next Pacific reset',
+      pauseUntil: youtubeUploadState.project.pauseUntil,
+    });
+  }
+  if (channelIsPaused(youtubeUploadState, channel, new Date())) {
+    return res.status(429).json({
+      error: `YouTube channel ${channel} is paused after uploadLimitExceeded`,
+      nextProbeAt: youtubeUploadState.channels[channel] && youtubeUploadState.channels[channel].nextProbeAt,
+    });
+  }
 
   const jobId = `yt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   uploadJobs.set(jobId, { status: 'starting', percent: 0, filename });
@@ -1130,9 +1201,16 @@ async function doUpload(jobId, filePath, filename, meta) {
 
     set({ status: 'complete', percent: 100, videoId: data.id, errorKind: null });
   } catch (err) {
-    const msg = err?.errors?.[0]?.message || err.message || 'Upload failed';
-    const errorKind = classifyUploadError(err);
-    set({ status: 'error', error: msg, errorKind });
+    const details = extractUploadErrorDetails(err);
+    const msg = details.message || err?.errors?.[0]?.message || err.message || 'Upload failed';
+    const errorKind = classifyYoutubeUploadError(err);
+    set({
+      status: 'error',
+      error: msg,
+      errorKind,
+      errorReason: details.reason,
+      errorCode: details.code,
+    });
 
     if (errorKind === 'fatal') {
       const state = loadJSON(STATE_FILE, {});
@@ -1664,70 +1742,58 @@ function maybeRunDiskCleanup() {
 
 // ── Background scheduler ──────────────────────────────────────────────────────
 
-async function runScheduler() {
-  const schedule = loadSchedule();
+function startScheduledYoutubeUpload() {
+  if (youtubeUploadInFlight) return false;
+
   const now = new Date();
-
-  const DAILY_CAP_YT = dailyYoutubeCap();  // YouTube uploads per channel per day (default 20)
-  const DAILY_CAP_IG = dailyInstagramCap();  // Instagram/Buffer posts per channel per day (default 20)
-  // Count clips already started uploading or done today per channel (UTC date),
-  // so overdue/backlogged clips respect the same cap as freshly scheduled ones.
-  const todayStr = now.toISOString().slice(0, 10); // YYYY-MM-DD UTC
-  const ytPostedToday   = {}; // { channel: count } for YouTube uploads
-  const bufPostedToday  = {}; // { channel: count } for Buffer/Instagram posts
-  for (const [, entry] of Object.entries(schedule)) {
-    const ch = normalizeChannel(entry.channel);
-    if (['uploading', 'done'].includes(entry.status)) {
-      const ts = entry.ytDoneAt || entry.uploadStartedAt;
-      if (ts && ts.slice(0, 10) === todayStr)
-        ytPostedToday[ch] = (ytPostedToday[ch] || 0) + 1;
-    }
-    if (['uploading', 'done'].includes(entry.bufferStatus)) {
-      const ts = entry.bufferDoneAt || entry.bufferStartedAt;
-      if (ts && ts.slice(0, 10) === todayStr)
-        bufPostedToday[ch] = (bufPostedToday[ch] || 0) + 1;
-    }
-  }
-
+  const schedule = loadSchedule();
   const connectedIds = connectedYoutubeAccountIds();
-  const anyConnected = connectedIds.size > 0;
+  if (!connectedIds.size) return false;
 
-  for (const [filename, entry] of Object.entries(schedule)) {
-    if (!anyConnected) break;
-    if (entry.status !== 'pending') continue;
-    if (schedulingInProgress.has(filename)) continue;
-    if (new Date(entry.scheduledAt) > now) continue;
-    if (entry.retryAt && new Date(entry.retryAt) > now) continue;
+  const skipFilenames = new Set();
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    const picked = pickNextYoutubeUpload(schedule, youtubeUploadState, now, { skipFilenames });
+    if (!picked) return false;
 
-    // Route to the account for this clip's channel (podcast/minddecoded/founders).
-    // Entries created before multi-account support won't have a channel —
-    // normalizeChannel() defaults those to "podcast". Fall back to a connected
-    // legacy yt-1 account when the channel-specific yo-* tokens are missing.
-    const accountId = entry.accountId || resolveAccountIdForChannel(normalizeChannel(entry.channel), connectedIds);
-    if (pausedAccounts.has(accountId)) continue;
-    if (!fs.existsSync(tokensFileFor(accountId))) continue; // chosen account got disconnected — skip until reconnected
-
-    // Enforce daily cap even for overdue clips (e.g. after a token reconnect).
-    const ch = normalizeChannel(entry.channel);
-    if ((ytPostedToday[ch] || 0) >= DAILY_CAP_YT) continue;
-
-    const filePath = resolveClipPath(filename);
-    if (!fs.existsSync(filePath)) {
-      entry.status = 'failed';
-      entry.error = 'File not found';
-      saveSchedule(loadSchedule()); // reload to avoid stomping concurrent writes
-      const s = loadSchedule();
-      s[filename] = { ...s[filename], status: 'failed', error: 'File not found' };
-      saveSchedule(s);
+    const { filename, entry, channel, probing, capProbe } = picked;
+    if (schedulingInProgress.has(filename)) {
+      skipFilenames.add(filename);
       continue;
     }
 
+    const accountId = entry.accountId || resolveAccountIdForChannel(channel, connectedIds);
+    if (pausedAccounts.has(accountId) || !fs.existsSync(tokensFileFor(accountId))) {
+      skipFilenames.add(filename);
+      continue;
+    }
+
+    const filePath = resolveClipPath(filename);
+    if (!fs.existsSync(filePath)) {
+      const s = loadSchedule();
+      if (s[filename]) {
+        s[filename].status = 'failed';
+        s[filename].error = 'File not found';
+        saveSchedule(s);
+      }
+      skipFilenames.add(filename);
+      continue;
+    }
+
+    youtubeUploadInFlight = filename;
+    youtubeUploadState.inFlight = filename;
+    if (probing && youtubeUploadState.channels[channel]) {
+      youtubeUploadState.channels[channel].probing = true;
+    }
+    if (capProbe && youtubeUploadState.channels[channel]) {
+      youtubeUploadState.channels[channel].lastCapProbeAt = now.toISOString();
+    }
+    noteProjectAttempt(youtubeUploadState, now);
+    saveYoutubeUploadState();
+
     schedulingInProgress.add(filename);
     schedulingStartedAt.set(filename, Date.now());
-    ytPostedToday[ch] = (ytPostedToday[ch] || 0) + 1; // count against today's cap within this tick
-    console.log(`[scheduler] Starting upload: ${filename} (account: ${accountId})`);
+    console.log(`[scheduler] Starting upload: ${filename} (account: ${accountId}, channel: ${channel}${probing ? ', probe' : ''})`);
 
-    // Mark as uploading so the dashboard reflects it immediately
     const s0 = loadSchedule();
     if (s0[filename]) {
       s0[filename].status = 'uploading';
@@ -1753,7 +1819,11 @@ async function runScheduler() {
         if (job.videoId) s[filename].videoId = job.videoId;
         s[filename].ytDoneAt = new Date().toISOString();
         delete s[filename].error;
+        delete s[filename].errorReason;
+        delete s[filename].errorCode;
+        delete s[filename].errorKind;
         delete s[filename].retryAt;
+        delete s[filename].quotaDeferred;
         if (shouldDeleteClip(s[filename], {
           deleteAfterUpload: DELETE_CLIPS_AFTER_UPLOAD,
           holdMs: CLEANUP_HOLD_MS,
@@ -1769,7 +1839,9 @@ async function runScheduler() {
             console.error(`[cleanup] Failed to delete posted clip ${filename}: ${cleanupErr.message}`);
           }
         }
+        noteChannelSuccess(youtubeUploadState, channel, s, new Date());
         saveSchedule(s);
+        saveYoutubeUploadState();
         console.log(`[scheduler] ${filename}: done`);
         scheduleSyncToGitHub(`${filename} done`);
         flushMemoryStore();
@@ -1780,18 +1852,49 @@ async function runScheduler() {
       }
 
       const msg = job?.error || 'Upload failed';
-      const kind = job?.errorKind || classifyUploadError(msg);
-      if (kind === 'quota') {
-        const deferred = deferChannelUntilTomorrow(s, entry.channel, now);
+      const kind = job?.errorKind || classifyYoutubeUploadError({
+        message: msg,
+        code: job?.errorCode,
+        reason: job?.errorReason,
+      });
+      applyErrorDetails(s[filename], {
+        message: msg,
+        code: job?.errorCode,
+        reason: job?.errorReason,
+      }, kind);
+
+      if (kind === 'channel_limit' || kind === 'quota') {
+        s[filename].status = 'pending';
+        const successes = successfulUploadsInWindow(s, channel, new Date()).length;
+        const nextProbe = pauseChannelForLimit(youtubeUploadState, channel, {
+          message: msg,
+          code: job?.errorCode,
+          reason: job?.errorReason || 'uploadLimitExceeded',
+        }, new Date(), successes);
+        s[filename].retryAt = nextProbe.toISOString();
         saveSchedule(s);
-        appendAlert(`YouTube daily upload quota reached for ${normalizeChannel(entry.channel)} — deferred ${deferred} clip(s) to tomorrow`);
-        console.warn(`[scheduler] Quota exceeded — deferred remaining ${normalizeChannel(entry.channel)} clips`);
+        saveYoutubeUploadState();
+        appendAlert(`YouTube channel upload limit reached for ${channel} — paused until a single probe at ${nextProbe.toISOString()}`);
+        console.warn(`[scheduler] uploadLimitExceeded for ${channel} — pausing channel until ${nextProbe.toISOString()}`);
+        return;
+      }
+      if (kind === 'project_quota') {
+        s[filename].status = 'pending';
+        const resumeAt = pauseProjectForQuota(youtubeUploadState, {
+          message: msg,
+          code: job?.errorCode,
+          reason: job?.errorReason || 'quotaExceeded',
+        }, new Date());
+        s[filename].retryAt = resumeAt.toISOString();
+        saveSchedule(s);
+        saveYoutubeUploadState();
+        appendAlert(`YouTube project upload quota exceeded — pausing all channels until ${resumeAt.toISOString()}`);
+        console.warn(`[scheduler] quotaExceeded — project uploads paused until ${resumeAt.toISOString()}`);
         return;
       }
       if (kind === 'auth') {
         pausedAccounts.add(accountId);
         s[filename].status = 'pending';
-        s[filename].error = msg;
         saveSchedule(s);
         appendAlert(`YouTube account ${accountId} needs reconnect (invalid_grant / expired OAuth). Uploads for this channel are paused.`);
         console.error(`[scheduler] Auth failure for ${accountId} — paused channel uploads`);
@@ -1806,15 +1909,48 @@ async function runScheduler() {
       }
 
       s[filename].status = 'failed';
-      s[filename].error = msg;
       saveSchedule(s);
       console.log(`[scheduler] ${filename}: failed`);
       scheduleSyncToGitHub(`${filename} failed`);
     }).finally(() => {
       schedulingInProgress.delete(filename);
       schedulingStartedAt.delete(filename);
+      youtubeUploadInFlight = null;
+      youtubeUploadState.inFlight = null;
+      if (youtubeUploadState.channels[channel]) youtubeUploadState.channels[channel].probing = false;
+      saveYoutubeUploadState();
+      setImmediate(() => {
+        try { startScheduledYoutubeUpload(); } catch (err) {
+          console.error(`[scheduler] Follow-up upload skipped: ${err.message}`);
+        }
+      });
     });
+    return true;
   }
+  return false;
+}
+
+async function runScheduler() {
+  if (schedulerTickRunning) return;
+  schedulerTickRunning = true;
+  try {
+  const schedule = loadSchedule();
+  const now = new Date();
+
+  const DAILY_CAP_IG = dailyInstagramCap();  // Instagram/Buffer posts per channel per day (default 20)
+  const todayStr = now.toISOString().slice(0, 10); // YYYY-MM-DD UTC
+  const bufPostedToday  = {}; // { channel: count } for Buffer/Instagram posts
+  for (const [, entry] of Object.entries(schedule)) {
+    const ch = normalizeChannel(entry.channel);
+    if (['uploading', 'done'].includes(entry.bufferStatus)) {
+      const ts = entry.bufferDoneAt || entry.bufferStartedAt;
+      if (ts && ts.slice(0, 10) === todayStr)
+        bufPostedToday[ch] = (bufPostedToday[ch] || 0) + 1;
+    }
+  }
+
+  startScheduledYoutubeUpload();
+
 
   // ── Instagram Reels (direct Graph API) ────────────────────────────────────
   // Independent of YouTube: a clip can post to Instagram even if the YouTube
@@ -1936,6 +2072,9 @@ async function runScheduler() {
     refreshStoragePause();
     if (!pausedForStorage) processQueue();
     else scheduleStorageRetry();
+  }
+  } finally {
+    schedulerTickRunning = false;
   }
 }
 
