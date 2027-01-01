@@ -192,6 +192,7 @@ Rules:
   Example — a clip where someone describes a stressful 14-hour flight delay:
     Good: "STRANDED AT THE AIRPORT FOR 14 HOURS"     (true — this is what's actually said)
     Bad:  "THE FLIGHT DELAY NASA TRIED TO COVER UP"  (invents a claim never made in the clip)
+- Jokes, hypotheticals, and quotes must stay jokes, hypotheticals, and quotes. Do not turn them into claims that a real person died, or into statements that a real person did something. Only attribute a statement or topic to a speaker when this clip's transcript supports that attribution. Generic lines like "everybody dies" or funeral jokes are not a death announcement.
 
 Respond ONLY with valid JSON — no markdown fences, no explanation outside the JSON.
 Format:
@@ -293,6 +294,9 @@ Format:
     distinct = select_distinct_clips(valid, max_count)
     if len(distinct) < len(valid):
         print(f"  Kept {len(distinct)} distinct clip(s) from {len(valid)} candidate(s)")
+    from metadata_guard import attach_transcript_excerpts, ground_clip_hooks
+    attach_transcript_excerpts(distinct, transcript)
+    ground_clip_hooks(distinct)
     return distinct
 
 

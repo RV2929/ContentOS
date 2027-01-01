@@ -123,6 +123,14 @@ def run(url: str, model_size: str = "base", channel: str = "podcast", skip_capti
             return []
 
         from clipper import process_clips
+        from metadata_guard import attach_transcript_excerpts, ground_clip_hooks
+
+        try:
+            transcript = json.loads(Path(transcript_path).read_text(encoding="utf-8"))
+            attach_transcript_excerpts(clips, transcript)
+            ground_clip_hooks(clips)
+        except Exception as exc:
+            print(f"  Warning: could not ground clip hooks ({exc})")
 
         clips_json_path = save_clips_json(clips, transcript_path)
 
@@ -283,12 +291,16 @@ def _generate_metadata(
         path_clip_pairs.append((filename, clip_data))
 
     clips_block = "\n".join(
-        f'Clip {i + 1}: Hook="{c.get("title", "")}" | Reason="{c.get("reason", "")}"'
+        (
+            f'Clip {i + 1}: Hook="{c.get("title", "")}" | Reason="{c.get("reason", "")}"\n'
+            f'Transcript excerpt: "{(c.get("transcript_excerpt") or "")[:1200]}"'
+        )
         for i, (_, c) in enumerate(path_clip_pairs)
     )
 
     leading_tag = "#Shorts, then "
     strategist_line = "You are a viral YouTube Shorts content strategist."
+    from metadata_guard import ACCURACY_RULES
 
     prompt = f"""{strategist_line}
 
@@ -296,13 +308,17 @@ Source video: "{video_title}"
 Uploader/Channel: "{video_uploader}"
 Description: "{video_description}"
 
+Use the source video fields only to identify the show. Do NOT treat the source title, source description, or outside news as evidence of what happens in a clip. Each clip's transcript excerpt is the source of truth.
+
+{ACCURACY_RULES}
+
 {clips_block}
 
 For EACH clip generate:
-- title: 60–100 chars, punchy, curiosity-driven, expert/authority framing when relevant. Include 1–2 relevant emojis naturally within the title to match the content's tone (e.g. 🔥 for bold claims, 😱 for shocking reveals, 💪 for motivation, 🧠 for insight) — tasteful, not random or excessive.
-- description: 2 sentences that tease without spoiling. Open with 1 relevant emoji that matches the clip's tone. No hashtags in the description text.
-- speaker_hashtag: a single lowercase hashtag for the video's main speaker/guest (e.g. "#taylorswift"), identified from the uploader/description/title above — not the channel's own brand name unless the channel IS the speaker. No spaces or punctuation besides the leading #. If no individual speaker can be confidently identified, return "".
-- topical_hashtags: an array of 6–10 hashtags specific to this clip's content (e.g. "#Entrepreneurship", "#PersonalBrand", "#StartupLife") — do NOT include the channel hashtags ({channel_hashtags_str}){' or #Shorts' if leading_tag else ''}, and do not repeat the speaker_hashtag.
+- title: 60–100 chars, punchy, curiosity-driven, expert/authority framing when relevant. Include 1–2 relevant emojis naturally within the title to match the content's tone (e.g. 🔥 for bold claims, 😱 for shocking reveals, 💪 for motivation, 🧠 for insight) — tasteful, not random or excessive. The title must accurately reflect THIS clip's transcript excerpt.
+- description: 2 sentences that tease without spoiling. Open with 1 relevant emoji that matches the clip's tone. No hashtags in the description text. Describe only what this clip's transcript supports. If the clip contains a joke, hypothetical, or quote, say so instead of stating it as fact.
+- speaker_hashtag: a single lowercase hashtag for the person actually named or speaking in THIS clip's transcript (e.g. "#taylorswift"). Do not infer a speaker from the source title alone. No spaces or punctuation besides the leading #. If no individual speaker can be confidently identified from the clip transcript, return "".
+- topical_hashtags: an array of 6–10 hashtags specific to this clip's transcript (e.g. "#Entrepreneurship", "#PersonalBrand", "#StartupLife") — do NOT include the channel hashtags ({channel_hashtags_str}){' or #Shorts' if leading_tag else ''}, and do not repeat the speaker_hashtag. Do not add hashtags that imply a death, crime, or personal failing unless the clip transcript supports that topic.
 
 Reply ONLY with a valid JSON array in the same order as the clips:
 [{{"title":"...","description":"...","speaker_hashtag":"...","topical_hashtags":["...","..."]}},...]"""
@@ -332,9 +348,31 @@ Reply ONLY with a valid JSON array in the same order as the clips:
         metadata_list = fallback
 
     result: dict[str, dict] = {}
-    for (filename, _), meta in zip(path_clip_pairs, metadata_list):
+    from metadata_guard import ensure_grounded_fields, grounded_hashtags
+    for (filename, clip_data), meta in zip(path_clip_pairs, metadata_list):
         title = (meta.get("title") or "").strip()
         description = (meta.get("description") or "").strip()
+        excerpt = (clip_data.get("transcript_excerpt") or "").strip()
+        if excerpt:
+            grounded, issues = ensure_grounded_fields(
+                {
+                    "title": title,
+                    "description": description,
+                    "hook": clip_data.get("title") or "",
+                    "speaker_hashtag": meta.get("speaker_hashtag") or "",
+                    "topical_hashtags": meta.get("topical_hashtags") or [],
+                },
+                excerpt,
+                rewrite=True,
+            )
+            if issues:
+                print(f"  Grounded metadata for {filename}: {'; '.join(issues[:3])}")
+            title = (grounded.get("title") or title).strip()
+            description = (grounded.get("description") or description).strip()
+            meta["speaker_hashtag"] = grounded.get("speaker_hashtag") or meta.get("speaker_hashtag") or ""
+            meta["topical_hashtags"] = grounded_hashtags(
+                excerpt, grounded.get("topical_hashtags") or meta.get("topical_hashtags") or [],
+            )
         # Normalize whatever Claude returned into a clean #hashtag token (strip spaces/punctuation).
         speaker_tag = re.sub(r"[^a-zA-Z0-9]", "", meta.get("speaker_hashtag") or "")
         speaker_hashtag = f"#{speaker_tag}" if speaker_tag else ""
@@ -437,6 +475,8 @@ def _schedule_clips(
             "clip_index": clip_index,
             "speaker_hashtag": meta.get("speaker_hashtag", ""),
             "topical_hashtags": meta.get("topical_hashtags", []),
+            "hook_title": clip_data.get("hookTitle") or clip_data.get("title", ""),
+            "transcript_excerpt": clip_data.get("transcript_excerpt", ""),
         }
 
     if not pending_filenames:
@@ -461,6 +501,11 @@ def _schedule_clips(
             "batchId": batch_id,
             "clipIndex": meta["clip_index"],
             "channel": channel,
+            "hookTitle": meta.get("hook_title", ""),
+            "transcriptExcerpt": meta.get("transcript_excerpt", ""),
+            "metadataReviewedAt": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "metadataGuardVersion": 1,
+            "hookNeedsReview": False,
         }
         newly_scheduled.append((filename, scheduled_at, meta["clip_index"]))
 

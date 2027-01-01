@@ -17,6 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         ffmpeg \
+        tesseract-ocr \
         fonts-dejavu-core \
         fonts-liberation \
         fonts-noto-color-emoji \

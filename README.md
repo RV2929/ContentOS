@@ -8,7 +8,7 @@ ContentOS turns a YouTube URL into vertical clips, schedules them, and posts to 
 2. Download with `yt-dlp`
 3. Transcribe on CPU (`faster-whisper` by default, WhisperX if installed). Episodes longer than `TRANSCRIBE_CHUNK_SECONDS` (default 12 minutes) are decoded and transcribed in overlapping chunks so 2–3 hour podcasts stay within Railway memory.
 4. Pick viral moments with Claude
-5. Cut 9:16 clips, burn captions, write titles
+5. Cut 9:16 clips, burn captions, write titles that stay faithful to each clip transcript
 6. Scheduler uploads due clips to YouTube and publishes Instagram Reels through Meta's Graph API
 
 Channels: `podcast` → Clipperz29, `minddecoded` → MindDecoded29, `founders` → Founders29x. Legacy keys `football` and `streamers` still route to MindDecoded29 and Founders29x. `tiktok` is a separate @yteditsss_ channel for IShowSpeed clips and never posts to YouTube or Instagram.
@@ -141,7 +141,9 @@ Connect Zernio on the free tier (2 accounts included):
 
 ## Captions
 
-Word captions sit in the lower blurred 9:16 band so they do not collide with subtitles already burned into the source. Pass `skipCaptions: true` (or `--skip-captions`) to burn only the short hook title. The hook title is shown for the first ~3 seconds. A single trailing emoji on the hook is rasterised with Noto Color Emoji and overlaid by FFmpeg, because libass does not reliably paint colour emoji on Linux. The same emoji can appear beside the caption band while a highlighted keyword from the hook is spoken.
+Word captions sit in the lower blurred 9:16 band so they do not collide with subtitles already burned into the source. Pass `skipCaptions: true` (or `--skip-captions`) to burn only the short hook title. The hook title is shown for the first ~3 seconds. Titles, hooks, descriptions, and hashtags are checked against the clip transcript so jokes, hypotheticals, and quotes are not rewritten as news that a real person died or as unattributed claims about a real person.
+
+After deploy, the worker automatically reviews pending, unposted clips: it corrects title/description/hashtag metadata from each clip transcript, leaves published videos unchanged, never deletes clips, and never changes which channel a clip posts to. Burned-in hooks that cannot be rewritten without re-rendering are flagged with `hookNeedsReview` and held from auto-posting. The review transcribes one short clip at a time and deletes temp audio so it stays within the 5 GB volume. A single trailing emoji on the hook is rasterised with Noto Color Emoji and overlaid by FFmpeg, because libass does not reliably paint colour emoji on Linux. The same emoji can appear beside the caption band while a highlighted keyword from the hook is spoken.
 
 ## YouTube downloads on cloud IPs
 

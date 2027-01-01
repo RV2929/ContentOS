@@ -68,6 +68,7 @@ const {
   canStartTiktokWork,
   MAX_FINISHED_CLIPS,
 } = require('./lib/tiktokLogic');
+const { clipBlockedForMetadataReview } = require('./lib/metadataGuard');
 
 function loadDotEnv() {
   const envPath = path.join(CONTENTOS_DIR, '.env');
@@ -159,6 +160,7 @@ const VENV_PYTHON        = pythonBin();
 const INSTAGRAM_POSTER   = path.join(CONTENTOS_DIR, 'instagram_poster.py');
 const TIKTOK_PIPELINE    = path.join(CONTENTOS_DIR, 'tiktok_speed.py');
 const ZERNIO_POSTER      = path.join(CONTENTOS_DIR, 'zernio_poster.py');
+const METADATA_REVIEW    = path.join(CONTENTOS_DIR, 'review_pending_metadata.py');
 const TIKTOK_STATE_FILE  = path.join(DATA_DIR, 'tiktok-state.json');
 const PERFORMANCE_COLLECTOR   = path.join(CONTENTOS_DIR, 'collect_performance.py');
 const PERFORMANCE_STATE_FILE  = path.join(DATA_DIR, 'performance-state.json');
@@ -1851,6 +1853,10 @@ function startScheduledYoutubeUpload() {
       skipFilenames.add(filename);
       continue;
     }
+    if (clipBlockedForMetadataReview(entry)) {
+      skipFilenames.add(filename);
+      continue;
+    }
 
     const accountId = entry.accountId || resolveAccountIdForChannel(channel, connectedIds);
     if (!accountId || pausedAccounts.has(accountId) || !fs.existsSync(tokensFileFor(accountId))) {
@@ -2067,6 +2073,7 @@ async function runScheduler() {
       if (normalizeChannel(entry.channel) !== 'podcast' && process.env.INSTAGRAM_ALL_CHANNELS !== '1') continue;
       if (!instagramReady(entry, now)) continue;
       if (bufferInProgress.has(filename)) continue;
+      if (clipBlockedForMetadataReview(entry)) continue;
 
       const filePath = resolveClipPath(filename);
       const title    = entry.title || path.basename(filename, path.extname(filename)).replace(/_/g, ' ');
@@ -2313,12 +2320,38 @@ function maybePublishTiktok() {
   });
 }
 
+let metadataReviewRunning = false;
+
+function startPendingMetadataReview() {
+  if (process.env.METADATA_REVIEW_ON_BOOT === '0') return;
+  if (metadataReviewRunning) return;
+  metadataReviewRunning = true;
+  console.log('[metadata] Reviewing pending clip titles, descriptions, and burned-in hooks');
+  const proc = spawn(VENV_PYTHON, [METADATA_REVIEW], {
+    cwd: CONTENTOS_DIR,
+    env: process.env,
+  });
+  proc.stdout.on('data', d => process.stdout.write(d));
+  proc.stderr.on('data', d => process.stderr.write(d));
+  proc.on('close', (code) => {
+    metadataReviewRunning = false;
+    if (code === 0) {
+      console.log('[metadata] Pending clip review finished');
+      scheduleSyncToGitHub('metadata review');
+    } else {
+      console.error(`[metadata] Pending clip review exited ${code}`);
+    }
+  });
+}
+
 // Check 5 s after startup then every 60 s
 setTimeout(runScheduler, 5000);
 setInterval(runScheduler, 60 * 1000);
 
 // Start queue processor — picks up any pending items
 setTimeout(processQueue, 3000);
+// Correct pending metadata after boot. Published videos are left untouched.
+setTimeout(startPendingMetadataReview, 8000);
 
 // ── Start ─────────────────────────────────────────────────────────────────────
 
