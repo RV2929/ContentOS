@@ -116,7 +116,35 @@ def run(url: str, model_size: str = "base", channel: str = "podcast", skip_capti
         # ── 3. Analyze ────────────────────────────────────────────────────────────
         _header(3, "Find viral moments (Claude)")
         from analyzer import find_viral_clips, save_clips_json
-        clips = find_viral_clips(transcript_path)
+        from topic_fit import source_channel_decision
+
+        try:
+            transcript_preview = json.loads(Path(transcript_path).read_text(encoding="utf-8"))
+            preview_text = " ".join(
+                (seg.get("text") or "").strip()
+                for seg in (transcript_preview.get("segments") or [])[:80]
+            )
+        except Exception:
+            preview_text = ""
+        source_text = " ".join([
+            str(video_meta.get("title") or ""),
+            str(video_meta.get("uploader") or ""),
+            preview_text,
+        ])
+        source_fit = source_channel_decision(source_text, channel)
+        if source_fit["action"] == "reassign":
+            print(
+                f"  Source fits {source_fit['channel']} better than {normalize_channel(channel)} "
+                f"— routing this episode to {source_fit['channel']}"
+            )
+            channel = source_fit["channel"]
+        elif source_fit["hold"]:
+            print(
+                f"  Source looks off-topic for {normalize_channel(channel)} "
+                f"({source_fit['reason']}). Clips will be scored individually and held if needed."
+            )
+
+        clips = find_viral_clips(transcript_path, channel=channel)
 
         if not clips:
             print("\nNo viral clips found. Try a longer video with more varied content.")
@@ -353,6 +381,9 @@ Reply ONLY with a valid JSON array in the same order as the clips:
         title = (meta.get("title") or "").strip()
         description = (meta.get("description") or "").strip()
         excerpt = (clip_data.get("transcript_excerpt") or "").strip()
+        from metadata_guard import description_needs_fill, fallback_description
+        if excerpt and description_needs_fill(description):
+            description = fallback_description(excerpt)
         if excerpt:
             grounded, issues = ensure_grounded_fields(
                 {
@@ -466,7 +497,13 @@ def _schedule_clips(
         clip_data = clips[clip_index - 1] if 0 <= clip_index - 1 < len(clips) else {}
         meta = metadata.get(filename, {})
         title = meta.get("title") or clip_data.get("title", "") or os.path.splitext(filename)[0].replace("_", " ")[:80]
-        description = meta.get("description") or "#Shorts"
+        description = meta.get("description") or ""
+        excerpt = clip_data.get("transcript_excerpt") or ""
+        from metadata_guard import description_needs_fill, fallback_description
+        if excerpt and description_needs_fill(description):
+            description = fallback_description(excerpt)
+            if description:
+                description = description + "\n\n#Shorts"
 
         pending_filenames.append(filename)
         pending_meta[filename] = {
@@ -477,13 +514,26 @@ def _schedule_clips(
             "topical_hashtags": meta.get("topical_hashtags", []),
             "hook_title": clip_data.get("hookTitle") or clip_data.get("title", ""),
             "transcript_excerpt": clip_data.get("transcript_excerpt", ""),
+            "channel": clip_data.get("channel") or channel,
+            "topic_fit_score": clip_data.get("topicFitScore"),
+            "topic_fit_hold": bool(clip_data.get("topicFitHold")),
+            "topic_fit_reason": clip_data.get("topicFitReason") or "",
+            "topic_fit_action": clip_data.get("topicFitAction") or "keep",
+            "topic_fit_reassigned_from": clip_data.get("topicFitReassignedFrom"),
         }
 
     if not pending_filenames:
         print("  No new clips to schedule.")
         return
 
-    slots = allocate_slots(schedule, channel, pending_filenames)
+    # Allocate per destination channel so reassigned clips join the right queue.
+    slots = {}
+    by_channel: dict[str, list[str]] = {}
+    for filename in pending_filenames:
+        dest = normalize_channel(pending_meta[filename].get("channel") or channel)
+        by_channel.setdefault(dest, []).append(filename)
+    for dest, names in by_channel.items():
+        slots.update(allocate_slots(schedule, dest, names))
 
     newly_scheduled: list[tuple[str, datetime.datetime, int]] = []
     for filename in pending_filenames:
@@ -500,13 +550,20 @@ def _schedule_clips(
             "bufferStatus": "pending",
             "batchId": batch_id,
             "clipIndex": meta["clip_index"],
-            "channel": channel,
+            "channel": normalize_channel(meta.get("channel") or channel),
             "hookTitle": meta.get("hook_title", ""),
             "transcriptExcerpt": meta.get("transcript_excerpt", ""),
             "metadataReviewedAt": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
             "metadataGuardVersion": 1,
             "hookNeedsReview": False,
+            "topicFitScore": meta.get("topic_fit_score"),
+            "topicFitHold": bool(meta.get("topic_fit_hold")),
+            "topicFitReason": meta.get("topic_fit_reason") or "",
+            "topicFitAction": meta.get("topic_fit_action") or "keep",
+            "topicFitVersion": 1,
         }
+        if meta.get("topic_fit_reassigned_from"):
+            schedule[filename]["topicFitReassignedFrom"] = meta["topic_fit_reassigned_from"]
         newly_scheduled.append((filename, scheduled_at, meta["clip_index"]))
 
     try:

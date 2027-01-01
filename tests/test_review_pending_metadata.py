@@ -50,6 +50,26 @@ def test_pending_review_corrects_metadata_without_changing_channel_or_deleting()
     assert "fileDeleted" not in updated
 
 
+def test_hashtag_only_description_is_filled_from_transcript():
+    entry = {
+        "status": "pending",
+        "channel": "minddecoded",
+        "title": "A speaker talks about being remembered",
+        "description": "#Shorts #mindset #psychology",
+        "scheduledAt": "2027-01-03T23:05:08.652Z",
+        "hookTitle": "BUFFETT QUOTE ON CHARACTER",
+        "transcriptExcerpt": FUNERAL_JOKE_TRANSCRIPT,
+        "metadataReviewedAt": "2027-01-01T00:00:00Z",
+        "metadataGuardVersion": 1,
+    }
+    updated = review_entry("clip.mp4", entry, transcript=FUNERAL_JOKE_TRANSCRIPT, rewrite=False)
+    body = updated["description"].split("\n\n#")[0]
+    assert "#Shorts" not in body
+    assert len(body) > 24
+    assert updated["status"] == "pending"
+    assert updated["channel"] == "minddecoded"
+
+
 def test_misleading_burned_in_hook_is_flagged_not_deleted():
     entry = {
         "status": "pending",
