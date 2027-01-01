@@ -12,8 +12,13 @@ import anthropic
 from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
 from anthropic.types.messages.batch_create_params import Request
 
-CLIPS_MIN_DURATION = 15   # seconds — ignore candidate clips shorter than this
-CLIPS_MAX_DURATION = 90   # seconds — cap candidates at this length
+from clip_boundaries import (
+    CLIPS_MAX_DURATION,
+    CLIPS_MIN_DURATION,
+    CLIPS_PREFERRED_MAX,
+    refine_clip_candidates,
+)
+from topic_fit import decide_topic_fit
 
 
 def _build_transcript_text(transcript: dict) -> str:
@@ -133,7 +138,28 @@ def select_distinct_clips(clips: list[dict], max_count: int, gap_s: float | None
     return picked
 
 
-def find_viral_clips(transcript_path: str) -> list[dict]:
+def _channel_brief(channel: str | None) -> str:
+    from scheduler_queue import normalize_channel
+    key = normalize_channel(channel)
+    briefs = {
+        "podcast": (
+            "Clipperz29 covers combat sports, fighters, athletes, discipline, and current "
+            "rivalries or drama. Prefer present-day feuds and stakes over old-school nostalgia. "
+            "Football and unrelated celebrity stories are off-topic."
+        ),
+        "minddecoded": (
+            "MindDecoded29 covers psychology, relationships, manipulation, and parenting. "
+            "Prefer clips that stand alone as a clear human insight."
+        ),
+        "founders": (
+            "Founders29x covers AI, money, business, and founders. Prefer clips about building, "
+            "capital, products, or decisions. Film-director stories and military nostalgia are off-topic."
+        ),
+    }
+    return briefs.get(key, briefs["podcast"])
+
+
+def find_viral_clips(transcript_path: str, channel: str = "podcast") -> list[dict]:
     """
     Send the transcript to Claude and get back viral clip candidates.
     Claude decides how many clips to return, scaled to episode length,
@@ -171,7 +197,9 @@ def find_viral_clips(transcript_path: str) -> list[dict]:
 {transcript_text}
 ---
 
-Your task: identify every moment in this video that has genuine viral potential as a short-form vertical clip (9:16).
+Channel brief: {_channel_brief(channel)}
+
+Your task: identify every moment in this video that has genuine viral potential as a short-form vertical clip (9:16) for this channel.
 
 Criteria for inclusion (a clip must meet AT LEAST ONE):
 - Opens with an irresistible hook that makes you need to keep watching
@@ -182,7 +210,10 @@ Criteria for inclusion (a clip must meet AT LEAST ONE):
 - Contains humour that lands naturally (not forced)
 
 Rules:
-- Each clip must be {CLIPS_MIN_DURATION}–{CLIPS_MAX_DURATION} seconds long.
+- Each clip must be {CLIPS_MIN_DURATION:.0f}–{CLIPS_MAX_DURATION:.0f} seconds long. Prefer {CLIPS_MIN_DURATION:.0f}–{CLIPS_PREFERRED_MAX:.0f} seconds.
+- Start on a strong complete spoken line. Do not start mid-sentence.
+- End on a finished thought. Keep the clip standalone.
+- Only pick moments that fit the channel brief above. Skip off-topic stories even if they are dramatic.
 - Timestamps must be within 0 – {total_dur:.1f}s.
 - Do NOT overlap clips.
 - Return between {min_count} and {max_count} clips when the episode actually contains that many strong moments. Only include a clip if it genuinely clears the bar above — do not pad to hit the minimum or the maximum.
@@ -283,21 +314,37 @@ Format:
         reason = item.get("reason", "")
         title = item.get("title", "")
         dur = e - s
-        if dur < CLIPS_MIN_DURATION or dur > CLIPS_MAX_DURATION:
-            print(f"  Skipping clip {s:.1f}–{e:.1f}s (duration {dur:.1f}s out of range)")
-            continue
         if s < 0 or e > total_dur + 5:  # +5s tolerance
             print(f"  Skipping clip {s:.1f}–{e:.1f}s (out of video range)")
             continue
         valid.append({"start": round(s, 2), "end": round(e, 2), "title": title, "reason": reason})
 
-    distinct = select_distinct_clips(valid, max_count)
+    refined = refine_clip_candidates(valid, transcript)
+    distinct = select_distinct_clips(refined, max_count)
     if len(distinct) < len(valid):
         print(f"  Kept {len(distinct)} distinct clip(s) from {len(valid)} candidate(s)")
     from metadata_guard import attach_transcript_excerpts, ground_clip_hooks
     attach_transcript_excerpts(distinct, transcript)
     ground_clip_hooks(distinct)
-    return distinct
+    kept = []
+    for clip in distinct:
+        decision = decide_topic_fit(
+            " ".join([clip.get("title") or "", clip.get("reason") or "", clip.get("transcript_excerpt") or ""]),
+            channel,
+        )
+        clip["topicFitScore"] = decision["score"]
+        clip["topicFitAction"] = decision["action"]
+        clip["topicFitHold"] = decision["hold"]
+        clip["topicFitReason"] = decision["reason"]
+        if decision["action"] == "reassign":
+            clip["channel"] = decision["channel"]
+            clip["topicFitReassignedFrom"] = decision["assignedChannel"]
+            print(f"  Reassigning clip '{clip.get('title')}' from {channel} to {decision['channel']}")
+        elif decision["hold"]:
+            print(f"  Holding off-topic clip '{clip.get('title')}' for {channel}: {decision['reason']}")
+        kept.append(clip)
+    kept.sort(key=lambda clip: (-float(clip.get("topicFitScore") or 0), float(clip.get("start") or 0)))
+    return kept
 
 
 

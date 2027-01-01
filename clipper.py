@@ -43,9 +43,7 @@ OUT_HEIGHT = 1920
 # (chest/shoulders visible). Increase toward 3.0 for more breathing room.
 FACE_CROP_EXPAND = 2.0
 
-# Brand watermark burned into every clip, three times (top/middle/bottom) so
-# cropping any one band still leaves the mark visible elsewhere in the frame.
-WATERMARK_TEXT = "@Clipperz29"
+# One brand watermark per channel, top-left, clear of faces, hook titles, and captions.
 WATERMARK_FONT = resolve_font_path()
 ASS_FONT_NAME = resolve_font_name()
 HOOK_TITLE_SECONDS = float(os.environ.get("HOOK_TITLE_SECONDS", "3"))
@@ -63,26 +61,26 @@ def _audio_encode_args() -> list[str]:
     return ["-c:a", "aac", "-b:a", CLIP_AUDIO_BITRATE]
 
 
-def _watermark_filter(in_label: str, out_label: str) -> str:
-    """
-    Chain three subtle drawtext overlays (top, vertical-center, bottom) of
-    WATERMARK_TEXT onto `in_label`, producing `out_label`.
+def watermark_text_for_channel(channel: str | None) -> str:
+    from channel_branding import watermark_text_for
+    return watermark_text_for(channel)
 
-    All three are horizontally centered and use the same faint styling as
-    before (fontsize 32, white@0.55, black@0.35 box). Top sits at y=28,
-    clear of the Title style's MarginV=420 band; bottom sits at y=h-th-28,
-    clear of the Caption style's MarginV=480 band; middle is vertically
-    centered, well clear of both.
+
+def _watermark_filter(in_label: str, out_label: str, channel: str = "podcast") -> str:
     """
+    Burn a single channel handle in the top-left corner.
+
+    Top-left sits above the hook title band, away from the centred face crop
+    and the lower caption band (Caption MarginV=160).
+    """
+    text = watermark_text_for_channel(channel).replace("\\", "\\\\").replace(":", "\\:").replace("'", "")
+    if not text:
+        return f"[{in_label}]null[{out_label}]"
     wm_font = WATERMARK_FONT.replace("\\", "\\\\").replace(":", "\\:")
-    base = (
-        f"drawtext=text='{WATERMARK_TEXT}':fontfile='{wm_font}':fontsize=32:"
-        f"fontcolor=white@0.55:box=1:boxcolor=black@0.35:boxborderw=10:x=(w-tw)/2"
-    )
     return (
-        f"[{in_label}]{base}:y=28[wm1];"
-        f"[wm1]{base}:y=(h-th)/2[wm2];"
-        f"[wm2]{base}:y=h-th-28[{out_label}]"
+        f"[{in_label}]drawtext=text='{text}':fontfile='{wm_font}':fontsize=28:"
+        f"fontcolor=white@0.55:box=1:boxcolor=black@0.35:boxborderw=8:"
+        f"x=24:y=28[{out_label}]"
     )
 
 
@@ -517,6 +515,7 @@ def cut_and_crop(
     ass_path: str | None = None,
     face_x: float = 0.5,
     emoji_overlays: list[dict] | None = None,
+    channel: str = "podcast",
 ) -> str:
     """
     Cut [start, end] from video_path, center-crop to 9:16, save to output_path.
@@ -545,9 +544,8 @@ def cut_and_crop(
         f"[bg][fg]overlay=(W-w)/2:(H-h)/2[ov]"
     )
 
-    # Brand watermark: small, semi-transparent text at top/middle/bottom,
-    # clear of the Title (MarginV=420) and Caption (MarginV=480) bands.
-    video_fc += ";" + _watermark_filter("ov", "wm")
+    # One channel watermark in the top-left corner, clear of faces and captions.
+    video_fc += ";" + _watermark_filter("ov", "wm", channel=channel)
 
     if ass_path:
         esc = ass_path.replace("\\", "\\\\").replace(":", "\\:")
@@ -631,6 +629,7 @@ def _build_intro_clip(
     commentary_text: str,
     output_path: str,
     face_x: float = 0.5,
+    channel: str = "podcast",
 ) -> str:
     """
     Render a short intro segment for TikTok clips: a frozen frame from the
@@ -666,7 +665,7 @@ def _build_intro_clip(
             f"[bg][fg]overlay=(W-w)/2:(H-h)/2[ov]"
         )
 
-        video_fc += ";" + _watermark_filter("ov", "wm")
+        video_fc += ";" + _watermark_filter("ov", "wm", channel=channel)
 
         fd, ass_path = tempfile.mkstemp(suffix=".ass", prefix="contentos_intro_")
         with os.fdopen(fd, "w", encoding="utf-8") as af:
@@ -802,7 +801,8 @@ def process_clips(
             transcript_words = _extract_words(json.load(f))
         print(f"  Loaded {len(transcript_words)} word timestamps for captions.")
 
-    out_dir = clips_dir_for(channel)
+    default_channel = channel
+    out_dir = clips_dir_for(default_channel)
     os.makedirs(out_dir, exist_ok=True)
 
     from disk_guard import ensure_free_space, render_headroom_bytes
@@ -819,11 +819,14 @@ def process_clips(
         reason = clip.get("reason", "")
         reason_slug = _safe_name(reason) if reason else f"clip{i}"
 
+        clip_channel = clip.get("channel") or default_channel
+        clip_out_dir = clips_dir_for(clip_channel)
+        os.makedirs(clip_out_dir, exist_ok=True)
         filename = f"{_safe_name(video_stem)}_{clip_label}{i:02d}_{reason_slug}.mp4"
-        out_path = os.path.join(out_dir, filename)
+        out_path = os.path.join(clip_out_dir, filename)
 
         dur = end - start
-        ensure_free_space(out_dir, clip_floor, "render the next clip")
+        ensure_free_space(clip_out_dir, clip_floor, "render the next clip")
         face_x = _detect_face_x(video_path, start, end)
         face_note = f"face @ {face_x:.0%}" if face_x != 0.5 else "centre crop"
         print(f"  [{i}/{len(clips)}] {start:.1f}s – {end:.1f}s ({dur:.1f}s) [{face_note}] → {filename}")
@@ -891,7 +894,7 @@ def process_clips(
         try:
             cut_and_crop(
                 video_path, start, end, raw_path, ass_path=ass_path, face_x=face_x,
-                emoji_overlays=emoji_overlays,
+                emoji_overlays=emoji_overlays, channel=clip_channel,
             )
             _generate_thumbnail(raw_path, name_hint=filename)
 
@@ -901,6 +904,7 @@ def process_clips(
                     os.close(fd)
                     _build_intro_clip(
                         video_path, start, commentary_audio, commentary_text, intro_path, face_x=face_x,
+                        channel=clip_channel,
                     )
                     _concat_intro_and_clip(intro_path, raw_path, out_path)
                     print(f"    ✓ Added commentary intro: \"{commentary_text[:60]}\"")

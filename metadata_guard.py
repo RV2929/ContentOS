@@ -116,6 +116,20 @@ def strip_hashtags(text: str) -> str:
     return _HASHTAG_RE.sub(" ", text or "").strip()
 
 
+_FOLLOW_LINE_RE = re.compile(r"Follow @[A-Za-z0-9_]+ for daily clips", re.I)
+
+
+def written_description_body(description: str) -> str:
+    text = _FOLLOW_LINE_RE.sub(" ", description or "")
+    text = strip_hashtags(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def description_needs_fill(description: str) -> bool:
+    letters = re.sub(r"[^A-Za-z]", "", written_description_body(description))
+    return len(letters) < 24
+
+
 def _split_camel(text: str) -> str:
     return re.sub(r"([a-z])([A-Z])", r"\1 \2", text or "")
 

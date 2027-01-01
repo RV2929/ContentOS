@@ -471,10 +471,14 @@ function clipIsDue(entry, now = new Date()) {
 }
 
 function pendingClipsForChannel(schedule, channel, now = new Date()) {
+  const { clipBlockedForTopicFit, postingScore } = require('./topicFit');
   const target = normalizeChannel(channel);
   return Object.entries(schedule || {})
     .filter(([, entry]) => entry && normalizeChannel(entry.channel) === target && clipIsDue(entry, now))
+    .filter(([, entry]) => !clipBlockedForTopicFit(entry))
     .sort((a, b) => {
+      const scoreDelta = postingScore(b[1]) - postingScore(a[1]);
+      if (scoreDelta) return scoreDelta;
       const aAt = a[1].scheduledAt || '';
       const bAt = b[1].scheduledAt || '';
       if (aAt !== bAt) return aAt.localeCompare(bAt);

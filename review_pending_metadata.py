@@ -22,10 +22,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from json_io import atomic_write_json, load_json
+from channel_branding import CHANNEL_BRANDING
 from metadata_guard import (
     METADATA_GUARD_VERSION,
     check_metadata,
     check_text,
+    description_needs_fill,
     ensure_grounded_fields,
     fallback_description,
     grounded_hashtags,
@@ -134,7 +136,8 @@ def ocr_hook_from_image(image_path: Path) -> str:
     lines = []
     for raw in (result.stdout or "").splitlines():
         line = raw.strip()
-        if not line or line.startswith("@Clipperz"):
+        handles = tuple(info["handle"] for info in CHANNEL_BRANDING.values() if info.get("handle"))
+        if not line or line.startswith("@Clipperz") or line.startswith(handles):
             continue
         letters = [ch for ch in line if ch.isalpha()]
         if letters and sum(ch.isupper() for ch in letters) / len(letters) >= 0.7:
@@ -209,9 +212,15 @@ def review_entry(
         "topicalHashtags": entry.get("topicalHashtags") or [],
     }
     issues = check_metadata(fields, excerpt) if excerpt else ["missing transcript"]
+    needs_fill = description_needs_fill(entry.get("description") or "")
+    if excerpt and needs_fill:
+        issues = list(issues) + ["missing written description"]
+        fields["description"] = fallback_description(excerpt)
     grounded, _ = ensure_grounded_fields(fields, excerpt, rewrite=rewrite) if excerpt else (
         fields, issues
     )
+    if excerpt and description_needs_fill(grounded.get("description") or ""):
+        grounded["description"] = fallback_description(excerpt)
 
     changed = False
     if excerpt and issues:
@@ -292,11 +301,12 @@ def review_pending_schedule(
             if is_published(entry):
                 skipped_published += 1
             continue
-        if (
+        already_reviewed = (
             entry.get("metadataGuardVersion") == METADATA_GUARD_VERSION
             and entry.get("metadataReviewedAt")
             and not entry.get("metadataReviewRetry")
-        ):
+        )
+        if already_reviewed and not description_needs_fill(entry.get("description") or ""):
             continue
         if limit is not None and reviewed >= limit:
             break

@@ -11,7 +11,9 @@ ContentOS turns a YouTube URL into vertical clips, schedules them, and posts to 
 5. Cut 9:16 clips, burn captions, write titles that stay faithful to each clip transcript
 6. Scheduler uploads due clips to YouTube and publishes Instagram Reels through Meta's Graph API
 
-Channels: `podcast` → Clipperz29, `minddecoded` → MindDecoded29, `founders` → Founders29x. Legacy keys `football` and `streamers` still route to MindDecoded29 and Founders29x. `tiktok` is a separate @yteditsss_ channel for IShowSpeed clips and never posts to YouTube or Instagram.
+Channels: `podcast` → Clipperz29 (`@Clipperz29`), `minddecoded` → MindDecoded29 (`@MindDecoded29x`), `founders` → Founders29x (`@Founders29x`). Legacy keys `football` and `streamers` still route to MindDecoded29 and Founders29x. Founders branding uses Founders29x. `tiktok` is a separate @yteditsss_ channel for IShowSpeed clips and never posts to YouTube or Instagram.
+
+New renders burn one channel watermark in the top-left corner and use that channel's follow line. Already-rendered pending clips keep the old burned-in `@Clipperz29` marks until they are posted; descriptions and follow lines can still be corrected without re-rendering.
 
 ## Local run
 
@@ -83,7 +85,7 @@ Do **not** treat this README as a production deploy. Use it when you are ready t
 3. Set the env vars above. Railway provides `RAILWAY_PUBLIC_DOMAIN`; `start.sh` turns that into `VIDEO_BASE_URL=https://<domain>` so Instagram can fetch clips with no tunnel.
 4. Put YouTube tokens and Instagram credentials in Railway variables, not in git.
 
-The volume keeps clips, downloads, and schedule state across deploys. Source videos and leftover partial downloads are deleted as soon as they are no longer needed, and rendered clips are deleted after successful uploads. If free space is low, the worker keeps the URL queue intact, pauses downloading/rendering, and resumes automatically after posting frees space. `/api/health` reports disk usage, whether processing is paused for storage, and YouTube pause state for the shared project quota and each channel. The process still starts when the volume is full so posting and cleanup can recover.
+The volume keeps clips, downloads, and schedule state across deploys. Source videos and leftover partial downloads are deleted as soon as they are no longer needed, and rendered clips are deleted after successful uploads. If free space is low, the worker keeps the URL queue intact, pauses downloading/rendering, and resumes automatically after posting frees space. `/api/health` reports disk usage, whether processing is paused for storage, YouTube pause state for the shared project quota and each channel, and per-channel topic-fit counts (`pending`, `onTopic`, `held`, `reassigned`, `unscored`, `missingDescription`). The process still starts when the volume is full so posting and cleanup can recover.
 
 ## YouTube upload pacing
 
@@ -110,7 +112,7 @@ Instagram posting is independent of YouTube. A failed or in-flight YouTube uploa
 
 ## Queue
 
-`POST /api/queue` with `{ "url", "channel", "skipCaptions" }` rejects duplicate YouTube IDs that are already queued or processed. Failed items can be submitted again.
+`POST /api/queue` with `{ "url", "channel", "skipCaptions" }` rejects duplicate YouTube IDs that are already queued or processed. Failed items can be submitted again. When a public YouTube title is available, the worker scores it against Clipperz29, MindDecoded29, and Founders29x and reassigns the job if another channel is a clearly better fit.
 
 The worker still runs one job at a time. When several channels are waiting, it rotates Clipperz29 → MindDecoded29 → Founders29x → @yteditsss_ so a long podcast does not starve the other channels. If a job is killed by a signal (`exited null (signal SIGKILL)` and similar), the queue records the signal and retries that item once.
 
@@ -143,7 +145,9 @@ Connect Zernio on the free tier (2 accounts included):
 
 Word captions sit in the lower blurred 9:16 band so they do not collide with subtitles already burned into the source. Pass `skipCaptions: true` (or `--skip-captions`) to burn only the short hook title. The hook title is shown for the first ~3 seconds. Titles, hooks, descriptions, and hashtags are checked against the clip transcript so jokes, hypotheticals, and quotes are not rewritten as news that a real person died or as unattributed claims about a real person.
 
-After deploy, the worker automatically reviews pending, unposted clips: it corrects title/description/hashtag metadata from each clip transcript, leaves published videos unchanged, never deletes clips, and never changes which channel a clip posts to. Burned-in hooks that cannot be rewritten without re-rendering are flagged with `hookNeedsReview` and held from auto-posting. The review transcribes one short clip at a time and deletes temp audio so it stays within the 5 GB volume. A single trailing emoji on the hook is rasterised with Noto Color Emoji and overlaid by FFmpeg, because libass does not reliably paint colour emoji on Linux. The same emoji can appear beside the caption band while a highlighted keyword from the hook is spoken.
+After deploy, the worker automatically reviews pending, unposted clips: it corrects title/description/hashtag metadata from each clip transcript, fills descriptions that are only hashtags, leaves published videos unchanged, never deletes clips, and never changes which channel a clip posts to during metadata review. Burned-in hooks that cannot be rewritten without re-rendering are flagged with `hookNeedsReview` and held from auto-posting. The review transcribes one short clip at a time and deletes temp audio so it stays within the 5 GB volume. A separate topic-fit pass then scores pending clips, holds clear off-topic items, and reassigns clips that clearly belong on another ContentOS channel. A single trailing emoji on the hook is rasterised with Noto Color Emoji and overlaid by FFmpeg, because libass does not reliably paint colour emoji on Linux. The same emoji can appear beside the caption band while a highlighted keyword from the hook is spoken.
+
+Clip selection prefers standalone 20–50s moments that start on a complete spoken line, and caps every new clip at 60s. Stronger on-topic clips post first, still within the existing ~10/day/channel YouTube cap.
 
 ## YouTube downloads on cloud IPs
 

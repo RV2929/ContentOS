@@ -69,6 +69,8 @@ const {
   MAX_FINISHED_CLIPS,
 } = require('./lib/tiktokLogic');
 const { clipBlockedForMetadataReview } = require('./lib/metadataGuard');
+const { followLineFor, instagramFollowLineFor, stripFollowLines } = require('./lib/channelBranding');
+const { clipBlockedForTopicFit, decideTopicFit, healthTopicFitPayload } = require('./lib/topicFit');
 
 function loadDotEnv() {
   const envPath = path.join(CONTENTOS_DIR, '.env');
@@ -330,11 +332,19 @@ app.get('/api/health', (req, res) => {
     publicUrl: PUBLIC_URL,
     youtube,
     ...healthDiskPayload(usage, { pausedForStorage, pauseReason }),
+    ...healthTopicFitPayload(loadSchedule()),
   });
 });
 
+async function fetchYoutubeOembed(url) {
+  const endpoint = `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`;
+  const response = await fetch(endpoint, { signal: AbortSignal.timeout(4000) });
+  if (!response.ok) return null;
+  return response.json();
+}
+
 // POST /api/queue — add a URL
-app.post('/api/queue', (req, res) => {
+app.post('/api/queue', async (req, res) => {
   const { url, channel, skipCaptions } = req.body || {};
   if (!url || !/^https?:\/\//i.test(url.trim())) {
     return res.status(400).json({ error: 'Valid YouTube URL required' });
@@ -351,19 +361,41 @@ app.post('/api/queue', (req, res) => {
     });
   }
 
+  let requestedChannel = normalizeChannel(channel);
+  let sourceTitle = '';
+  let topicFit = null;
+  if (!isTiktokChannel(requestedChannel)) {
+    try {
+      const oembed = await fetchYoutubeOembed(trimmed);
+      sourceTitle = (oembed && oembed.title) || '';
+      const author = (oembed && oembed.author_name) || '';
+      if (sourceTitle || author) {
+        topicFit = decideTopicFit(`${sourceTitle} ${author}`, requestedChannel);
+        if (topicFit.action === 'reassign') {
+          console.log(`[queue] Reassigning ${trimmed} from ${requestedChannel} to ${topicFit.channel} (${topicFit.reason})`);
+          requestedChannel = topicFit.channel;
+        }
+      }
+    } catch (err) {
+      console.warn(`[queue] Could not score source fit for ${trimmed}: ${err.message}`);
+    }
+  }
+
   const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   q.queue.push({
-    id, url: trimmed, title: '', status: 'queued',
-    channel: normalizeChannel(channel),
+    id, url: trimmed, title: sourceTitle, status: 'queued',
+    channel: requestedChannel,
     skipCaptions: !!skipCaptions,
     addedAt: new Date().toISOString(), startedAt: null,
     completedAt: null, clipsCount: 0, batchId: null, error: null,
+    topicFitAction: topicFit ? topicFit.action : null,
+    topicFitReason: topicFit ? topicFit.reason : null,
   });
   saveQueue(q);
   writeQueueData();
   scheduleSyncToGitHub('queue: added URL');
   processQueue();
-  res.json({ ok: true, id });
+  res.json({ ok: true, id, channel: requestedChannel, title: sourceTitle });
 });
 
 // DELETE /api/queue/:id — remove an item (not while processing)
@@ -1233,7 +1265,10 @@ app.post('/api/upload/youtube', (req, res) => {
 
   res.json({ jobId });
 
-  doUpload(jobId, filePath, filename, { title, description, visibility, accountId }).catch(console.error);
+  doUpload(jobId, filePath, filename, {
+    title, description, visibility, accountId,
+    channel: scheduled?.channel || 'podcast',
+  }).catch(console.error);
 });
 
 async function doUpload(jobId, filePath, filename, meta) {
@@ -1245,11 +1280,9 @@ async function doUpload(jobId, filePath, filename, meta) {
     const youtube = google.youtube({ version: 'v3', auth: client });
     const fileSize = fs.statSync(filePath).size;
 
-    const FOLLOW_LINE = 'Follow @Clipperz29 for daily clips';
-    const rawDesc = meta.description?.trim() || '';
-    const descWithFollow = rawDesc.includes(FOLLOW_LINE)
-      ? rawDesc
-      : (rawDesc ? rawDesc + '\n\n' + FOLLOW_LINE : FOLLOW_LINE);
+    const FOLLOW_LINE = followLineFor(meta.channel || 'podcast') || 'Follow @Clipperz29 for daily clips';
+    const rawDesc = stripFollowLines(meta.description?.trim() || '');
+    const descWithFollow = rawDesc ? rawDesc + '\n\n' + FOLLOW_LINE : FOLLOW_LINE;
     const desc = descWithFollow.toLowerCase().includes('#shorts')
       ? descWithFollow
       : descWithFollow + '\n\n#Shorts';
@@ -1515,7 +1548,8 @@ function dedupeTags(tags) {
 function buildInstagramCaption(title, entry = {}) {
   const clean = title.split(' ').filter(w => !w.startsWith('#')).join(' ');
   const tags = dedupeTags([...pickHashtags(entry), '#Reels', '#Instagram', '#FYP', '#Viral']);
-  return `${clean}\n\nFollow @clipperz29_ for daily clips\n\n${tags.join(' ')}`;
+  const follow = instagramFollowLineFor(entry.channel || 'podcast') || 'Follow @clipperz29_ for daily clips';
+  return `${clean}\n\n${follow}\n\n${tags.join(' ')}`;
 }
 
 function doInstagramPost(filePath, filename, caption) {
@@ -1853,7 +1887,7 @@ function startScheduledYoutubeUpload() {
       skipFilenames.add(filename);
       continue;
     }
-    if (clipBlockedForMetadataReview(entry)) {
+    if (clipBlockedForMetadataReview(entry) || clipBlockedForTopicFit(entry)) {
       skipFilenames.add(filename);
       continue;
     }
@@ -1906,6 +1940,7 @@ function startScheduledYoutubeUpload() {
       description: entry.description || '',
       visibility: entry.visibility || 'public',
       accountId,
+      channel,
     }).then(async () => {
       const job = uploadJobs.get(jobId);
       const s = loadSchedule();
@@ -2073,7 +2108,7 @@ async function runScheduler() {
       if (normalizeChannel(entry.channel) !== 'podcast' && process.env.INSTAGRAM_ALL_CHANNELS !== '1') continue;
       if (!instagramReady(entry, now)) continue;
       if (bufferInProgress.has(filename)) continue;
-      if (clipBlockedForMetadataReview(entry)) continue;
+      if (clipBlockedForMetadataReview(entry) || clipBlockedForTopicFit(entry)) continue;
 
       const filePath = resolveClipPath(filename);
       const title    = entry.title || path.basename(filename, path.extname(filename)).replace(/_/g, ' ');
@@ -2321,9 +2356,36 @@ function maybePublishTiktok() {
 }
 
 let metadataReviewRunning = false;
+let topicFitReviewRunning = false;
+const TOPIC_FIT_REVIEW = path.join(CONTENTOS_DIR, 'review_pending_topic_fit.py');
+
+function startPendingTopicFitReview() {
+  if (process.env.TOPIC_FIT_REVIEW_ON_BOOT === '0') return;
+  if (topicFitReviewRunning) return;
+  topicFitReviewRunning = true;
+  console.log('[topic-fit] Scoring pending clips and holding clear off-topic items');
+  const proc = spawn(VENV_PYTHON, [TOPIC_FIT_REVIEW], {
+    cwd: CONTENTOS_DIR,
+    env: process.env,
+  });
+  proc.stdout.on('data', d => process.stdout.write(d));
+  proc.stderr.on('data', d => process.stderr.write(d));
+  proc.on('close', (code) => {
+    topicFitReviewRunning = false;
+    if (code === 0) {
+      console.log('[topic-fit] Pending clip topic-fit review finished');
+      scheduleSyncToGitHub('topic fit review');
+    } else {
+      console.error(`[topic-fit] Pending clip topic-fit review exited ${code}`);
+    }
+  });
+}
 
 function startPendingMetadataReview() {
-  if (process.env.METADATA_REVIEW_ON_BOOT === '0') return;
+  if (process.env.METADATA_REVIEW_ON_BOOT === '0') {
+    startPendingTopicFitReview();
+    return;
+  }
   if (metadataReviewRunning) return;
   metadataReviewRunning = true;
   console.log('[metadata] Reviewing pending clip titles, descriptions, and burned-in hooks');
@@ -2341,6 +2403,7 @@ function startPendingMetadataReview() {
     } else {
       console.error(`[metadata] Pending clip review exited ${code}`);
     }
+    startPendingTopicFitReview();
   });
 }
 
